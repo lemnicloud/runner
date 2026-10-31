@@ -1,0 +1,186 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"angelcloud/backend/api"
+)
+
+// Every template gets these, whatever the runtime: the svc user, the mount points
+// cells rely on, the jail resolver, and baked-in ldconfig hints.
+const jailResolver = "100.96.0.53"
+
+func (a *Agent) templateDataset(rv api.RuntimeVersion) (dataset, snapshot string) {
+	snap := a.cfg.ZFSPrefix + "/" + rv.Snapshot // templates/<runtime>/v<n>@ready
+	ds, _, _ := strings.Cut(snap, "@")
+	return ds, snap
+}
+
+// reconcileRuntimes builds queued runtime versions for this runner's pool.
+func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) {
+	for _, rv := range snap.Runtimes {
+		_, snapshot := a.templateDataset(rv)
+		if zfsExists(snapshot) {
+			if rv.Status != "ready" {
+				a.reportRuntime(ctx, rv, "ready", "")
+			}
+			continue
+		}
+		if rv.Status == "ready" {
+			continue // built by another runner in the pool; copying it over comes with multi-host
+		}
+		a.log.Info("building runtime version", "runtime", rv.Runtime, "version", rv.Version)
+		a.reportRuntime(ctx, rv, "building", "")
+		if err := a.buildTemplate(rv); err != nil {
+			a.log.Error("runtime build failed", "runtime", rv.Runtime, "error", err)
+			a.reportRuntime(ctx, rv, "failed", err.Error())
+			continue
+		}
+		a.reportRuntime(ctx, rv, "ready", "")
+		a.log.Info("runtime version ready", "runtime", rv.Runtime, "version", rv.Version)
+	}
+}
+
+func (a *Agent) buildTemplate(rv api.RuntimeVersion) error {
+	ds, snapshot := a.templateDataset(rv)
+	if zfsExists(ds) {
+		// A half-built template from an interrupted build; start over.
+		if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+			return err
+		}
+	}
+	if _, err := run("zfs", "create", "-p", ds); err != nil {
+		return err
+	}
+	root, err := zfsMountpoint(ds)
+	if err != nil {
+		return err
+	}
+
+	var base, pkgs, setup, smoke []string
+	var files []struct {
+		Path, Contents, Mode string
+	}
+	_ = json.Unmarshal(rv.BasePackages, &base)
+	_ = json.Unmarshal(rv.Packages, &pkgs)
+	_ = json.Unmarshal(rv.SetupCommands, &setup)
+	_ = json.Unmarshal(rv.SmokeTests, &smoke)
+	_ = json.Unmarshal(rv.Files, &files)
+
+	abi, err := run("pkg", "config", "abi")
+	if err != nil {
+		return err
+	}
+	osv, _ := run("uname", "-U")
+	pkg := []string{"--rootdir", root, "-o", "ABI=" + strings.TrimSpace(abi), "-o", "OSVERSION=" + strings.TrimSpace(osv)}
+
+	// pkg verifies signatures with keys inside the root.
+	if _, err := run("install", "-d", filepath.Join(root, "usr/share/keys")); err != nil {
+		return err
+	}
+	if _, err := run("sh", "-c", "cp -R /usr/share/keys/pkg* "+shellQuote(filepath.Join(root, "usr/share/keys"))+"/"); err != nil {
+		return err
+	}
+	if _, err := run("pkg", append(pkg, append([]string{"install", "-y", "--repository", "FreeBSD-base"}, base...)...)...); err != nil {
+		return err
+	}
+	if len(pkgs) > 0 {
+		if _, err := run("pkg", append(pkg, append([]string{"install", "-y", "--repository", "FreeBSD-ports"}, pkgs...)...)...); err != nil {
+			return err
+		}
+	}
+
+	if _, err := run("pw", "-R", root, "useradd", "svc", "-u", "1000", "-d", "/home/svc", "-s", "/usr/sbin/nologin", "-c", "angelcloud service"); err != nil {
+		return err
+	}
+	for _, d := range []string{"srv", "var/log/angel", "var/run", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			return err
+		}
+	}
+	if _, err := run("install", "-d", "-o", "1000", "-g", "1000", filepath.Join(root, "home/svc")); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(root, "etc/resolv.conf"), []byte("nameserver "+jailResolver+"\n"), 0o644); err != nil {
+		return err
+	}
+	for _, f := range files {
+		mode, err := strconv.ParseUint(f.Mode, 8, 32)
+		if err != nil {
+			mode = 0o644
+		}
+		p := filepath.Join(root, filepath.Clean("/"+f.Path))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(p, []byte(f.Contents), os.FileMode(mode)); err != nil {
+			return err
+		}
+	}
+	for _, c := range setup {
+		if _, err := run("chroot", root, "/bin/sh", "-c", c); err != nil {
+			return err
+		}
+	}
+
+	// Jails never run /etc/rc, so the hints rc.d would create at boot are baked in.
+	if _, err := run("chroot", root, "/sbin/ldconfig", "-elf", "/lib", "/usr/lib", "/usr/local/lib"); err != nil {
+		return err
+	}
+	if err := checkLibraries(root); err != nil {
+		return err
+	}
+	for _, c := range smoke {
+		if _, err := run("chroot", root, "/bin/sh", "-c", c); err != nil {
+			return fmt.Errorf("smoke test %q: %w", c, err)
+		}
+	}
+	_ = os.RemoveAll(filepath.Join(root, "var/cache/pkg"))
+	_ = os.RemoveAll(filepath.Join(root, "var/db/pkg/repos"))
+
+	if _, err := run("zfs", "snapshot", snapshot); err != nil {
+		return err
+	}
+	_, err = run("zfs", "set", "readonly=on", ds)
+	return err
+}
+
+// checkLibraries fails if any binary under /usr/local needs a library the template lacks.
+// Ports assume a full base system; the minimal jail set doesn't have everything.
+func checkLibraries(root string) error {
+	if _, err := os.Stat(filepath.Join(root, "usr/local")); err != nil {
+		return nil
+	}
+	out, _ := run("chroot", root, "/bin/sh", "-c",
+		`find /usr/local -type f \( -perm -100 -o -name '*.so*' \) -exec ldd {} + 2>/dev/null | grep 'not found' | sort -u`)
+	if missing := strings.TrimSpace(out); missing != "" {
+		return fmt.Errorf("missing libraries:\n%s", missing)
+	}
+	return nil
+}
+
+func (a *Agent) reportRuntime(ctx context.Context, rv api.RuntimeVersion, status, buildLog string) {
+	body := map[string]any{"status": status, "build_log": buildLog}
+	if status == "ready" {
+		ds, _ := a.templateDataset(rv)
+		root, _ := zfsMountpoint(ds)
+		fv, _ := run("chroot", root, "/bin/freebsd-version", "-u")
+		osv, _ := run("uname", "-U")
+		size, _ := run("zfs", "get", "-Hp", "-o", "value", "used", ds)
+		pkgs, _ := run("pkg", "--rootdir", root, "query", "%n-%v")
+		body["freebsd_version"] = strings.TrimSpace(fv)
+		body["osversion"] = atoi(osv)
+		body["size_bytes"] = atoi(size)
+		body["packages"] = strings.Fields(pkgs)
+	}
+	if _, err := a.client.call(ctx, http.MethodPost, "/internal/runtime-versions/"+rv.ID+"/status", body, nil); err != nil {
+		a.log.Warn("reporting runtime version", "error", err)
+	}
+}

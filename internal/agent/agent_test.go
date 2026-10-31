@@ -1,0 +1,80 @@
+package agent
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"angelcloud/backend/api"
+)
+
+func TestAddresses(t *testing.T) {
+	host, jail := addresses("100.96.1.0/24", 11)
+	if host != "100.96.1.22" || jail != "100.96.1.23" {
+		t.Errorf("got %s / %s", host, jail)
+	}
+}
+
+func TestFreeIndexSkipsUsed(t *testing.T) {
+	s := &state{Cells: map[string]*localCell{"a": {Index: 1}, "b": {Index: 3}}}
+	if n, ok := s.freeIndex(); !ok || n != 2 {
+		t.Errorf("freeIndex = %d, %v; want 2", n, ok)
+	}
+}
+
+func TestShellQuote(t *testing.T) {
+	if got := shellQuote(`it's`); got != `'it'\''s'` {
+		t.Errorf("got %s", got)
+	}
+}
+
+func TestRedactURLs(t *testing.T) {
+	in := "git fetch https://ada:tok3n@git.example.com/acme/app.git: exit status 128"
+	if got := redactURLs(in); got != "git fetch https://***@git.example.com/acme/app.git: exit status 128" {
+		t.Errorf("got %s", got)
+	}
+}
+
+func TestCheckoutMessage(t *testing.T) {
+	cases := map[string]error{
+		"Authentication failed. Check the access token in the repository URL.":                           &fetchError{reason: fetchReason("remote: unauthorized\nfatal: Authentication failed for 'https://h/r.git/'"), err: errors.New("git -C /zroot/x fetch")},
+		"Repository not found. Check the URL, and include an access token if the repository is private.": &fetchError{reason: fetchReason("fatal: repository 'https://h/r.git/' not found"), err: errors.New("x")},
+		"The repository host couldn't be reached.":                                                       &fetchError{reason: fetchReason("fatal: unable to access 'https://h/r.git/': Could not resolve host: h"), err: errors.New("x")},
+		"No branch, tag or commit named dev in the repository.":                                          fmt.Errorf("wrapped: %w", &refError{ref: "dev"}),
+		"The checkout couldn't be prepared. If this keeps happening, contact your administrator.":        errors.New("zfs create -p zroot/angelcloud/repos/x: exit status 1"),
+	}
+	for want, err := range cases {
+		if got := checkoutMessage(err); got != want {
+			t.Errorf("checkoutMessage(%v) = %q, want %q", err, got, want)
+		}
+	}
+}
+
+func TestRenderDNS(t *testing.T) {
+	net := &api.CellNetwork{ID: "net1", Name: "backend", VXLANID: 1, Bits: 16}
+	snap := &api.WatchResponse{
+		Cells: []api.Cell{
+			{ID: "a", DesiredState: "running", Network: net},
+			{ID: "b", DesiredState: "stopped", Network: net}, // retired: no longer answered
+			{ID: "c", DesiredState: "running"},               // not in a network
+		},
+		Networks: []api.NetworkDNS{{ID: "net1", Name: "backend", Records: map[string][]string{"api": {"10.10.0.2", "10.10.0.3"}}}},
+	}
+	ips := map[string]string{"a": "100.96.1.3", "b": "100.96.1.5", "c": "100.96.1.7"}
+	got := renderDNS(snap, func(id string) string { return ips[id] })
+	for _, want := range []string{
+		`local-zone: "internal." static`,
+		`access-control-view: 100.96.1.3/32 "n-net1"`,
+		`local-zone: "backend.internal." static`,
+		`local-data: "api.backend.internal. 5 IN A 10.10.0.2"`,
+		`local-data: "api.backend.internal. 5 IN A 10.10.0.3"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "100.96.1.5") || strings.Contains(got, "100.96.1.7") {
+		t.Errorf("only running networked cells get the view:\n%s", got)
+	}
+}

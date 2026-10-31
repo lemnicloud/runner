@@ -1,0 +1,25 @@
+#!/bin/sh
+
+# PROVIDE: angelcloud_runner
+# REQUIRE: NETWORKING pf local_unbound zfs
+# KEYWORD: shutdown
+#
+# angelcloud_runner_enable="YES"
+# angelcloud_runner_config="/usr/local/etc/angelcloud/runner.json"
+
+. /etc/rc.subr
+
+name=angelcloud_runner
+rcvar=angelcloud_runner_enable
+load_rc_config $name
+
+: ${angelcloud_runner_enable:="NO"}
+: ${angelcloud_runner_config:="/usr/local/etc/angelcloud/runner.json"}
+
+pidfile="/var/run/${name}.pid"
+procname="daemon"
+command="/usr/sbin/daemon"
+command_args="-f -r -R 5 -P ${pidfile} -o /var/log/angelcloud/runner.log /usr/local/bin/angelcloud-runner -c ${angelcloud_runner_config}"
+start_precmd="install -d -m 0700 /var/log/angelcloud /var/db/angelcloud"
+
+run_rc_command "$1"

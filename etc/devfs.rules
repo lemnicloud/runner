@@ -1,0 +1,4 @@
+# Append to /etc/devfs.rules. Cells see only the basic devices (null, zero, random, std*, ...).
+[angel_jail=10]
+add include $devfsrules_hide_all
+add include $devfsrules_unhide_basic

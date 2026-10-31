@@ -1,0 +1,7 @@
+{
+  "backend_url": "https://backend.example.internal",
+  "name": "runner-1",
+  "join_token": "paste the pool's join token here",
+  "private_address": "192.168.64.10",
+  "zfs_prefix": "zroot/angelcloud"
+}
