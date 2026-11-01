@@ -131,8 +131,8 @@ func TestBuildHelpers(t *testing.T) {
 }
 
 func TestRctlRules(t *testing.T) {
-	got := rctlRules(json.RawMessage(`{"cpu": 0.5, "memory_mb": 256, "disk_read_mbps": 20, "disk_write_mbps": 10, "disk_write_iops": 200}`))
-	for _, want := range []string{"pcpu:deny=50", "memoryuse:sigkill=256M", "readbps:throttle=20m", "writebps:throttle=10m", "writeiops:throttle=200"} {
+	got := rctlRules(json.RawMessage(`{"cpu": 0.5, "memory_mb": 256, "disk_read_mbps": 20, "disk_write_mbps": 10}`))
+	for _, want := range []string{"pcpu:deny=50", "memoryuse:sigkill=256M", "readbps:throttle=20m", "writebps:throttle=10m"} {
 		if !slices.Contains(got, want) {
 			t.Errorf("rules %v lack %s", got, want)
 		}

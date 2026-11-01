@@ -329,7 +329,6 @@ func rctlRules(raw json.RawMessage) []string {
 		MaxOpenFiles int     `json:"max_open_files"`
 		ReadMBps     int     `json:"disk_read_mbps"`
 		WriteMBps    int     `json:"disk_write_mbps"`
-		WriteIOPS    int     `json:"disk_write_iops"`
 	}
 	_ = json.Unmarshal(raw, &placed)
 	var rctl []string
@@ -347,16 +346,14 @@ func rctlRules(raw json.RawMessage) []string {
 		rctl = append(rctl, fmt.Sprintf("openfiles:deny=%d", placed.MaxOpenFiles))
 	}
 	// Disk I/O can only be throttled: a jail over its rate sleeps a little. On ZFS, reads count
-	// only when they go to disk (ARC hits are free), writes as they're written, and readiops
-	// doesn't hold reads back, so it isn't offered. Measured on the dev VM, volumes included.
+	// only when they go to disk (ARC hits are free) and writes as they're written. No IOPS
+	// limits: readiops doesn't hold ZFS reads back, and writeiops counts write calls (log
+	// lines included), not disk operations. Measured on the dev VM, volumes included.
 	if placed.ReadMBps > 0 {
 		rctl = append(rctl, fmt.Sprintf("readbps:throttle=%dm", placed.ReadMBps))
 	}
 	if placed.WriteMBps > 0 {
 		rctl = append(rctl, fmt.Sprintf("writebps:throttle=%dm", placed.WriteMBps))
-	}
-	if placed.WriteIOPS > 0 {
-		rctl = append(rctl, fmt.Sprintf("writeiops:throttle=%d", placed.WriteIOPS))
 	}
 	return append(rctl, "coredumpsize:deny=0")
 }
