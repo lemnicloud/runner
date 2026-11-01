@@ -14,7 +14,7 @@
     acr_zfs_dataset: zroot/angelcloud
     acr_pf_conf: /data/etc/pf.conf
     acr_resolver: 100.96.0.53                          # the cells' DNS resolver, on lo1
-    acr_zfs_arc_max: ""                                # bytes; set to cap the ARC (count it in the pool's reserved memory)
+    acr_zfs_arc_max: ""                                # bytes; set to cap the ARC (cells' memory caps can add up to all of RAM, or more)
 
   # angelcloud's runner: runs cells (one jail each) from the backend's desired state.
   # Copy the binary to bin/, put the pool's join token in join-token (0600) for the first

@@ -36,7 +36,7 @@ vfs.zfs.arc.max=536870912
 EOF
 ```
 
-Size `vfs.zfs.arc.max` for the host, and count it in the pool's reserved memory: cell memory caps never overcommit RAM.
+Size `vfs.zfs.arc.max` for the host: runners are dedicated machines and cell memory caps can add up to all of RAM (or more, when the pool oversells memory), so a capped ARC keeps the host's own memory predictable.
 
 ### 2. Networking and firewall
 
