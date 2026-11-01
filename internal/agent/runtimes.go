@@ -26,6 +26,25 @@ func (a *Agent) templateDataset(rv api.RuntimeVersion) (dataset, snapshot string
 // reconcileRuntimes builds queued runtime versions for this runner's pool.
 func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) {
 	for _, rv := range snap.Runtimes {
+		// Retired: nothing needs this template. Destroy it, and retry next pass if a
+		// cell or build clone still holds the snapshot.
+		if rv.Status == "retired" {
+			ds, _ := a.templateDataset(rv)
+			if zfsExists(ds) {
+				if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+					a.log.Error("destroying runtime version", "runtime", rv.Runtime, "version", rv.Version, "error", err)
+					continue
+				}
+				a.log.Info("runtime version destroyed", "runtime", rv.Runtime, "version", rv.Version)
+			}
+			// Another runner in the pool may still have a copy. The one that built it
+			// reports once its dataset is gone, and the record is removed then.
+			if rv.BuiltBy != "" && rv.BuiltBy != snap.Runner.ID {
+				continue
+			}
+			a.reportRuntimeDestroyed(ctx, rv)
+			continue
+		}
 		_, snapshot := a.templateDataset(rv)
 		if zfsExists(snapshot) {
 			if rv.Status != "ready" {
@@ -164,6 +183,12 @@ func checkLibraries(root string) error {
 		return fmt.Errorf("missing libraries:\n%s", missing)
 	}
 	return nil
+}
+
+func (a *Agent) reportRuntimeDestroyed(ctx context.Context, rv api.RuntimeVersion) {
+	if _, err := a.client.call(ctx, http.MethodPost, "/internal/runtime-versions/"+rv.ID+"/status", map[string]any{"destroyed": true}, nil); err != nil {
+		a.log.Warn("reporting destroyed runtime version", "error", err)
+	}
 }
 
 func (a *Agent) reportRuntime(ctx context.Context, rv api.RuntimeVersion, status, buildLog string) {
