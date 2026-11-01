@@ -188,10 +188,18 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 	if err != nil {
 		return fmt.Errorf("service repository: %w", err)
 	}
-	for _, d := range []string{privateDir(id), a.logDir(id), filepath.Dir(a.confPath(id))} {
+	for _, d := range []string{a.logDir(id), filepath.Dir(a.confPath(id))} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
+	}
+	// Searchable by the service user, so it can read /var/run/ld-elf.so.hints.
+	// The env file in here stays root-only (0600).
+	if err := os.MkdirAll(privateDir(id), 0o711); err != nil {
+		return err
+	}
+	if err := os.Chmod(privateDir(id), 0o711); err != nil {
+		return err
 	}
 
 	// The process's environment, as an env file only root can read. start.sh loads it and
