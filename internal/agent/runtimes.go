@@ -17,6 +17,24 @@ import (
 // cells rely on, the jail resolver, and baked-in ldconfig hints.
 const jailResolver = "100.96.0.53"
 
+// ldconfigScript rebuilds the dynamic linker's hints the way /etc/rc.d/ldconfig
+// would: the standard directories, plus each directory a package listed under
+// /usr/local/libdata/ldconfig. Run inside the template, and again at cell start
+// because the cell's private /var/run mount hides the template's hints file.
+const ldconfigScript = `dirs="/lib /usr/lib /usr/local/lib"
+if [ -d /usr/local/libdata/ldconfig ]; then
+	for f in /usr/local/libdata/ldconfig/*; do
+		[ -f "$f" ] || continue
+		while IFS= read -r line || [ -n "$line" ]; do
+			line=${line%%#*}
+			set -- $line
+			line=$1
+			[ -n "$line" ] && [ -d "$line" ] && dirs="$dirs $line"
+		done < "$f"
+	done
+fi
+/sbin/ldconfig -elf $dirs`
+
 func (a *Agent) templateDataset(rv api.RuntimeVersion) (dataset, snapshot string) {
 	snap := a.cfg.ZFSPrefix + "/" + rv.Snapshot // templates/<runtime>/v<n>@ready
 	ds, _, _ := strings.Cut(snap, "@")
@@ -149,8 +167,9 @@ func (a *Agent) buildTemplate(rv api.RuntimeVersion) error {
 		}
 	}
 
-	// Jails never run /etc/rc, so the hints rc.d would create at boot are baked in.
-	if _, err := run("chroot", root, "/sbin/ldconfig", "-elf", "/lib", "/usr/lib", "/usr/local/lib"); err != nil {
+	// Jails never run /etc/rc, which is what reads the extra directories ports list
+	// under /usr/local/libdata/ldconfig (LLVM, Perl, and so on).
+	if _, err := run("chroot", root, "/bin/sh", "-c", ldconfigScript); err != nil {
 		return err
 	}
 	if err := checkLibraries(root); err != nil {

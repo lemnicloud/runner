@@ -228,6 +228,7 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 			fmt.Sprintf("ifconfig %sb inet %s/31 up", ep, jailIP),
 			"route -q add default " + hostIP,
 			networkUp,
+			ldconfigScript,
 			"unset TERM",
 			". /var/run/env",
 			"exec /usr/sbin/daemon -r -R 2 -H -u svc -t cell-" + id +
