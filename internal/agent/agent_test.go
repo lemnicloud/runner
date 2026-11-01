@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -104,5 +105,25 @@ func TestPrepareMountPoint(t *testing.T) {
 	}
 	if _, err := os.Lstat("/etc/x"); err == nil {
 		t.Fatal("followed a symlink out of the checkout")
+	}
+}
+
+func TestBuildHelpers(t *testing.T) {
+	tl := &tail{max: 8}
+	fmt.Fprint(tl, "hello ")
+	fmt.Fprint(tl, "world!")
+	if tl.String() != "o world!" {
+		t.Errorf("tail = %q", tl.String())
+	}
+	env := strings.Join(buildEnv(map[string]string{"HOME": "/tmp", "NODE_ENV": "production"}), " ")
+	if !strings.Contains(env, "HOME=/home/svc") || !strings.Contains(env, "NODE_ENV=production") || strings.Contains(env, "HOME=/tmp") {
+		t.Errorf("build env = %s", env)
+	}
+	if msg := buildMessage(errBuildTimeout); !strings.Contains(msg, "30 minutes") {
+		t.Errorf("timeout message = %q", msg)
+	}
+	exit := exec.Command("sh", "-c", "exit 3").Run()
+	if msg := buildMessage(exit); !strings.Contains(msg, "exit status 3") {
+		t.Errorf("exit message = %q", msg)
 	}
 }

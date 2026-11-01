@@ -64,8 +64,8 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 		}
 		wanted[cell.ID] = true
 		rv, ok := runtimes[cell.RuntimeVersion]
-		if !ok || cell.CommitSHA == "" {
-			continue // the runtime or the checkout isn't ready yet
+		if !ok || (cell.CommitSHA == "" && !cell.Application) {
+			continue // the runtime or the checkout isn't ready yet (applications have no checkout)
 		}
 		if _, snapshot := a.templateDataset(rv); !zfsExists(snapshot) {
 			continue
@@ -178,6 +178,12 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 	if err != nil {
 		return err
 	}
+	// An application has no checkout: its /srv is an empty dataset, there for its volumes.
+	if repoDS := a.repoDataset(cell.ServiceID); cell.Application && !zfsExists(repoDS) {
+		if _, err := run("zfs", "create", "-p", repoDS); err != nil {
+			return err
+		}
+	}
 	repo, err := zfsMountpoint(a.repoDataset(cell.ServiceID))
 	if err != nil {
 		return fmt.Errorf("service repository: %w", err)
@@ -240,30 +246,8 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 		}
 	}
 
-	var placed struct {
-		CPU          float64 `json:"cpu"`
-		MemoryMB     int     `json:"memory_mb"`
-		MaxProcesses int     `json:"max_processes"`
-		MaxOpenFiles int     `json:"max_open_files"`
-	}
-	_ = json.Unmarshal(cell.PlacedResources, &placed)
-	var rctl []string
-	if placed.CPU > 0 {
-		rctl = append(rctl, fmt.Sprintf("pcpu:deny=%d", int(placed.CPU*100)))
-	}
-	if placed.MemoryMB > 0 {
-		// The hard cap kills the process that crosses it; nothing is paged out (jails never swap).
-		rctl = append(rctl, fmt.Sprintf("memoryuse:sigkill=%dM", placed.MemoryMB), fmt.Sprintf("memoryuse:devctl=%dM", placed.MemoryMB*9/10))
-	}
-	if placed.MaxProcesses > 0 {
-		rctl = append(rctl, fmt.Sprintf("maxproc:deny=%d", placed.MaxProcesses))
-	}
-	if placed.MaxOpenFiles > 0 {
-		rctl = append(rctl, fmt.Sprintf("openfiles:deny=%d", placed.MaxOpenFiles))
-	}
-	rctl = append(rctl, "coredumpsize:deny=0")
 	var rctlScript strings.Builder
-	for _, r := range rctl {
+	for _, r := range rctlRules(cell.PlacedResources) {
 		fmt.Fprintf(&rctlScript, "rctl -a jail:%s:%s\n", name, r)
 	}
 	rctlPath := filepath.Join(filepath.Dir(a.confPath(id)), id+".rctl")
@@ -297,7 +281,7 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 	allow.set_hostname = 0; allow.raw_sockets = 0; allow.mount = 0; allow.chflags = 0;
 	allow.mlock = 0; allow.socket_af = 0; allow.reserved_ports = 0; allow.read_msgbuf = 0;
 	allow.unprivileged_proc_debug = 0;
-	sysvmsg = disable; sysvsem = disable; sysvshm = disable;
+	sysvmsg = new; sysvsem = new; sysvshm = new;
 	exec.clean;
 	exec.created = "/bin/sh %s";
 	exec.start = "/bin/sh /var/run/start.sh";
@@ -311,8 +295,54 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 		return err
 	}
 
-	// Network: a routed /31 on its own epair. pf's main ruleset holds the shared policy;
-	// the anchor only lets this cell out and the edge (the host) in to its port.
+	if err := platformLink(snap.Runner.JailSubnet, lc.Index, name, cell.Port); err != nil {
+		return err
+	}
+	if cell.Network != nil {
+		if err := attachNetwork(lc.Index, cell.Network); err != nil {
+			return err
+		}
+	}
+
+	if _, err := run("jail", "-f", a.confPath(id), "-c", name); err != nil {
+		return err
+	}
+	lc.StartedAt = time.Now()
+	return nil
+}
+
+// rctlRules turns a cell's (or build's) placed resources into rctl rules for its jail.
+func rctlRules(raw json.RawMessage) []string {
+	var placed struct {
+		CPU          float64 `json:"cpu"`
+		MemoryMB     int     `json:"memory_mb"`
+		MaxProcesses int     `json:"max_processes"`
+		MaxOpenFiles int     `json:"max_open_files"`
+	}
+	_ = json.Unmarshal(raw, &placed)
+	var rctl []string
+	if placed.CPU > 0 {
+		rctl = append(rctl, fmt.Sprintf("pcpu:deny=%d", int(placed.CPU*100)))
+	}
+	if placed.MemoryMB > 0 {
+		// The hard cap kills the process that crosses it; nothing is paged out by the cap itself.
+		rctl = append(rctl, fmt.Sprintf("memoryuse:sigkill=%dM", placed.MemoryMB), fmt.Sprintf("memoryuse:devctl=%dM", placed.MemoryMB*9/10))
+	}
+	if placed.MaxProcesses > 0 {
+		rctl = append(rctl, fmt.Sprintf("maxproc:deny=%d", placed.MaxProcesses))
+	}
+	if placed.MaxOpenFiles > 0 {
+		rctl = append(rctl, fmt.Sprintf("openfiles:deny=%d", placed.MaxOpenFiles))
+	}
+	return append(rctl, "coredumpsize:deny=0")
+}
+
+// platformLink gives a jail its routed /31 on the platform network: an epair whose host
+// side is in the "angel" group. pf's main ruleset holds the shared policy; the jail's anchor
+// only lets it out, and the edge (the host) in to its port when it has one.
+func platformLink(subnet string, index int, jail string, port int) error {
+	ep := epair(index)
+	hostIP, jailIP := addresses(subnet, index)
 	if _, err := run("ifconfig", ep+"a"); err == nil {
 		_, _ = run("ifconfig", ep+"a", "destroy")
 	}
@@ -331,23 +361,11 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 		return err
 	}
 	rules := fmt.Sprintf("pass in quick on %sa inet to any keep state\n", ep)
-	if cell.Port > 0 {
-		rules += fmt.Sprintf("pass out quick on %sa inet proto tcp from %s to %s port %d\n", ep, hostIP, jailIP, cell.Port)
+	if port > 0 {
+		rules += fmt.Sprintf("pass out quick on %sa inet proto tcp from %s to %s port %d\n", ep, hostIP, jailIP, port)
 	}
-	if _, err := runInput(rules, "pfctl", "-a", "angel/"+name, "-f", "-"); err != nil {
-		return err
-	}
-	if cell.Network != nil {
-		if err := attachNetwork(lc.Index, cell.Network); err != nil {
-			return err
-		}
-	}
-
-	if _, err := run("jail", "-f", a.confPath(id), "-c", name); err != nil {
-		return err
-	}
-	lc.StartedAt = time.Now()
-	return nil
+	_, err = runInput(rules, "pfctl", "-a", "angel/"+jail, "-f", "-")
+	return err
 }
 
 // stopCell removes a cell's current jail but keeps its address. Its dataset is destroyed

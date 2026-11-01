@@ -16,12 +16,37 @@ func (a *Agent) repoDataset(serviceID string) string {
 	return a.cfg.ZFSPrefix + "/repos/" + serviceID
 }
 
+// gitDataset holds a service's git metadata, outside its checkout: cells and builds see the
+// checkout, never .git. A build runs untrusted code with the checkout writable, and git
+// config or hooks it could plant there would run as root on the next checkout.
+func (a *Agent) gitDataset(serviceID string) string {
+	return a.cfg.ZFSPrefix + "/gitdirs/" + serviceID
+}
+
 // reconcileReleases checks out releases assigned to this runner into the service's
 // live repository dataset, which its jail mounts read-only at /srv.
 func (a *Agent) reconcileReleases(ctx context.Context, snap *api.WatchResponse) {
+	// Builds this process isn't running were cut off by a restart: clean them up. Their
+	// releases, still "building", are checked out and built again below.
+	for id, index := range a.state.Builds {
+		if _, running := a.building[id]; !running {
+			a.log.Info("cleaning up an interrupted build", "release", id)
+			if garbage := a.teardownBuild(id, index); garbage != "" {
+				a.state.Garbage = append(a.state.Garbage, garbage)
+			}
+			delete(a.state.Builds, id)
+		}
+	}
+	busy := map[string]bool{} // services with a build running: their checkout is in use
+	for _, svc := range a.building {
+		busy[svc] = true
+	}
 	for _, rel := range snap.Releases {
-		if a.done[rel.ID] {
+		if _, running := a.building[rel.ID]; a.done[rel.ID] || running {
 			continue
+		}
+		if busy[rel.ServiceID] {
+			continue // after the current build
 		}
 		a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "checking_out"})
 		sha, err := a.checkout(rel)
@@ -31,31 +56,61 @@ func (a *Agent) reconcileReleases(ctx context.Context, snap *api.WatchResponse) 
 			a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "failed", Error: checkoutMessage(err)})
 			continue
 		}
-		a.done[rel.ID] = true
 		a.log.Info("checked out", "service", rel.ServiceID, "ref", rel.Ref, "commit", sha)
+		if rel.BuildScript != "" {
+			checkout, err := zfsMountpoint(a.repoDataset(rel.ServiceID))
+			if err != nil {
+				a.done[rel.ID] = true
+				a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "failed", Error: checkoutMessage(err)})
+				continue
+			}
+			a.startBuild(ctx, snap, rel, sha, checkout)
+			busy[rel.ServiceID] = true
+			continue
+		}
+		a.done[rel.ID] = true
 		a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "ready", CommitSHA: sha})
 	}
 }
 
 func (a *Agent) checkout(rel api.Release) (string, error) {
-	ds := a.repoDataset(rel.ServiceID)
-	if !zfsExists(ds) {
-		if _, err := run("zfs", "create", "-p", ds); err != nil {
+	var dir, gitDir string
+	for _, d := range []struct {
+		ds   string
+		path *string
+	}{{a.repoDataset(rel.ServiceID), &dir}, {a.gitDataset(rel.ServiceID), &gitDir}} {
+		if !zfsExists(d.ds) {
+			if _, err := run("zfs", "create", "-p", d.ds); err != nil {
+				return "", err
+			}
+		}
+		mp, err := zfsMountpoint(d.ds)
+		if err != nil {
+			return "", err
+		}
+		*d.path = mp
+	}
+	git := func(args ...string) (string, error) {
+		return run("git", append([]string{"--git-dir", gitDir, "--work-tree", dir,
+			"-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)...)
+	}
+
+	// Checkouts from before gitdirs kept .git in the checkout: move it out once. Anything
+	// else called .git there (a build could make one) is removed, never trusted.
+	if fi, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+		if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+			if _, err := run("cp", "-Rp", filepath.Join(dir, ".git")+"/.", gitDir); err != nil {
+				return "", err
+			}
+		}
+		if err := os.RemoveAll(filepath.Join(dir, ".git")); err != nil {
 			return "", err
 		}
 	}
-	dir, err := zfsMountpoint(ds)
-	if err != nil {
-		return "", err
-	}
-	git := func(args ...string) (string, error) {
-		return run("git", append([]string{"-C", dir, "-c", "safe.directory=" + dir}, args...)...)
-	}
 
 	// The URL may carry credentials (https://user:token@host/repo.git). It is passed to
-	// each fetch and never stored: no remote is configured, so nothing in the checkout
-	// (which every cell mounts at /srv) contains it.
-	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+	// each fetch and never stored: no remote is configured, so nothing contains it.
+	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
 		if _, err := git("init", "--quiet"); err != nil {
 			return "", err
 		}

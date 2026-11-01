@@ -39,10 +39,12 @@ type Agent struct {
 	done     map[string]bool // releases already checked out, so a stale snapshot doesn't redo them
 	// Last status sent per volume, so unchanged volumes aren't reported every pass.
 	reportedVolumes map[string]api.VolumeStatus
+	// Builds running in this process: release → service.
+	building map[string]string
 }
 
 func New(cfg *Config, log *slog.Logger) *Agent {
-	return &Agent{cfg: cfg, log: log, client: newClient(cfg.BackendURL), reported: map[string]api.CellStatus{}, done: map[string]bool{}, reportedVolumes: map[string]api.VolumeStatus{}}
+	return &Agent{cfg: cfg, log: log, client: newClient(cfg.BackendURL), reported: map[string]api.CellStatus{}, done: map[string]bool{}, reportedVolumes: map[string]api.VolumeStatus{}, building: map[string]string{}}
 }
 
 func (a *Agent) Run(ctx context.Context) error {

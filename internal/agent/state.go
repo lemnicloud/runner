@@ -13,6 +13,8 @@ type state struct {
 	Cells map[string]*localCell `json:"cells"`
 	// Datasets of stopped jails still waiting to be destroyed.
 	Garbage []string `json:"garbage"`
+	// Builds in progress, by release: the address index each one holds.
+	Builds map[string]int `json:"builds"`
 }
 
 type localCell struct {
@@ -23,7 +25,7 @@ type localCell struct {
 }
 
 func loadState(path string) (*state, error) {
-	s := &state{Cells: map[string]*localCell{}}
+	s := &state{Cells: map[string]*localCell{}, Builds: map[string]int{}}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -36,6 +38,9 @@ func loadState(path string) (*state, error) {
 	}
 	if s.Cells == nil {
 		s.Cells = map[string]*localCell{}
+	}
+	if s.Builds == nil {
+		s.Builds = map[string]int{}
 	}
 	return s, nil
 }
@@ -62,6 +67,9 @@ func (s *state) freeIndex() (int, bool) {
 	used := map[int]bool{}
 	for _, li := range s.Cells {
 		used[li.Index] = true
+	}
+	for _, index := range s.Builds {
+		used[index] = true
 	}
 	for n := 1; n <= maxJailIndex; n++ {
 		if !used[n] {
