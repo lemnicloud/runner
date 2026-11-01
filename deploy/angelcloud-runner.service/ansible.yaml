@@ -1,6 +1,8 @@
 - hosts: localhost
   connection: local
   become: true
+  # The play stops on purpose until there is a join token; restarts it queued must still happen.
+  force_handlers: true
   vars:
     acr_root: /data/srv/apps/angelcloud-runner.service
     acr_bin: "{{ acr_root }}/bin/angelcloud-runner"   # built elsewhere: GOOS=freebsd go build
@@ -139,7 +141,7 @@
               interface: {{ acr_resolver }}
               access-control: 0.0.0.0/0 refuse
               access-control: 100.96.0.0/11 allow
-              auto-trust-anchor-file: "{{ acr_conf }}/unbound/root.key"
+              auto-trust-anchor-file: "{{ acr_conf }}/unbound/trust/root.key"
               hide-identity: yes
               hide-version: yes
               ip-ratelimit: 200
@@ -159,16 +161,25 @@
         mode: "0644"
         force: false
 
+    # unbound rewrites the root key next to itself (RFC 5011), so its directory is unbound's.
+    - name: Create the trust anchor directory
+      ansible.builtin.file:
+        state: directory
+        path: "{{ acr_conf }}/unbound/trust"
+        owner: unbound
+        group: unbound
+        mode: "0755"
+
     - name: Fetch the DNSSEC root key
       ansible.builtin.command:
-        cmd: unbound-anchor -a {{ (acr_conf ~ '/unbound/root.key') | quote }}
-        creates: "{{ acr_conf }}/unbound/root.key"
+        cmd: unbound-anchor -a {{ (acr_conf ~ '/unbound/trust/root.key') | quote }}
+        creates: "{{ acr_conf }}/unbound/trust/root.key"
       register: acr_anchor
       failed_when: acr_anchor.rc not in [0, 1]   # 1: the key was written or updated
 
     - name: Let unbound update the root key
       ansible.builtin.file:
-        path: "{{ acr_conf }}/unbound/root.key"
+        path: "{{ acr_conf }}/unbound/trust/root.key"
         owner: unbound
         group: unbound
         mode: "0644"
