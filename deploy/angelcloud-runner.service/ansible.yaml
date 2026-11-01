@@ -311,6 +311,11 @@
           run_rc_command "$1"
       notify: Restart angelcloud_runner
 
+    # Restart for changed files now, before the start below: otherwise a first run starts the
+    # service and then restarts it at the end, cutting off whatever it began in between.
+    - name: Apply pending restarts
+      ansible.builtin.meta: flush_handlers
+
     - name: Enable and start angelcloud_runner
       ansible.builtin.service:
         state: started
