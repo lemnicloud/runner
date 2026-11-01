@@ -80,7 +80,12 @@ func (a *Agent) checkout(rel api.Release) (string, error) {
 	if _, err := git("checkout", "--force", "--detach", sha); err != nil {
 		return "", err
 	}
-	if _, err := git("clean", "-ffdx"); err != nil {
+	// Volume mount points are untracked directories in the checkout; git clean keeps them.
+	clean := []string{"clean", "-ffdx"}
+	for _, p := range rel.KeepPaths {
+		clean = append(clean, "-e", "/"+p)
+	}
+	if _, err := git(clean...); err != nil {
 		return "", err
 	}
 	return sha, nil

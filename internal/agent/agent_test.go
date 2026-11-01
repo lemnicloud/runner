@@ -3,6 +3,8 @@ package agent
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -76,5 +78,31 @@ func TestRenderDNS(t *testing.T) {
 	}
 	if strings.Contains(got, "100.96.1.5") || strings.Contains(got, "100.96.1.7") {
 		t.Errorf("only running networked cells get the view:\n%s", got)
+	}
+}
+
+func TestPrepareMountPoint(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.Symlink("/etc", filepath.Join(repo, "evil")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "README"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareMountPoint(repo, "data/uploads"); err != nil {
+		t.Fatalf("nested mount point: %v", err)
+	}
+	if fi, err := os.Lstat(filepath.Join(repo, "data", "uploads")); err != nil || !fi.IsDir() {
+		t.Errorf("data/uploads wasn't created as a directory: %v", err)
+	}
+	var ce *cellError
+	for path, want := range map[string]string{"evil": "symlink", "evil/x": "symlink", "README": "file", "README/x": "file", "a/../b": "isn't valid"} {
+		err := prepareMountPoint(repo, path)
+		if !errors.As(err, &ce) || !strings.Contains(ce.msg, want) {
+			t.Errorf("prepareMountPoint(%q) = %v, want a %q error", path, err, want)
+		}
+	}
+	if _, err := os.Lstat("/etc/x"); err == nil {
+		t.Fatal("followed a symlink out of the checkout")
 	}
 }

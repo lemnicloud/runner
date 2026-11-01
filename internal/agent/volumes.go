@@ -1,0 +1,133 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"angelcloud/backend/api"
+)
+
+// Volumes: a namespace's persistent storage on this runner, one ZFS dataset each under
+// volumes/<namespace>/<volume>, thinly provisioned (refquota is the size), owned by the
+// cells' svc user. Cells mount them read-write at /srv/<path>.
+
+const svcUID = 1000 // the svc user every runtime template has
+
+func (a *Agent) volumeDataset(namespaceID, volumeID string) string {
+	return a.cfg.ZFSPrefix + "/volumes/" + namespaceID + "/" + volumeID
+}
+
+// reconcileVolumes creates, resizes and destroys this runner's volume datasets. Only a volume
+// the backend marks deleted is ever destroyed: one missing from the snapshot is left alone.
+func (a *Agent) reconcileVolumes(ctx context.Context, snap *api.WatchResponse) {
+	for _, v := range snap.Volumes {
+		ds := a.volumeDataset(v.NamespaceID, v.ID)
+		if v.DesiredState == "deleted" {
+			if zfsExists(ds) {
+				if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+					a.log.Error("destroying volume", "volume", v.ID, "error", err)
+					continue // busy (a stopping cell still has it mounted): next pass
+				}
+				a.log.Info("volume destroyed", "volume", v.ID)
+			}
+			a.report(ctx, "/internal/volumes/"+v.ID+"/status", api.VolumeStatus{Destroyed: true})
+			continue
+		}
+		status := api.VolumeStatus{Status: "ready"}
+		if err := ensureVolume(ds, v.SizeMB); err != nil {
+			a.log.Error("preparing volume", "volume", v.ID, "error", err)
+			status = api.VolumeStatus{Status: "failed", Error: "The volume couldn't be prepared. If this keeps happening, contact your administrator."}
+		} else if used, err := run("zfs", "get", "-Hp", "-o", "value", "used", ds); err == nil {
+			status.UsedBytes, _ = strconv.ParseInt(strings.TrimSpace(used), 10, 64)
+		}
+		if prev, ok := a.reportedVolumes[v.ID]; !ok || prev != status {
+			a.reportedVolumes[v.ID] = status
+			a.report(ctx, "/internal/volumes/"+v.ID+"/status", status)
+		}
+	}
+}
+
+// ensureVolume creates a volume's dataset, or brings its size up to date.
+func ensureVolume(ds string, sizeMB int) error {
+	quota := strconv.FormatInt(int64(sizeMB)<<20, 10)
+	if !zfsExists(ds) {
+		// exec=off: files written at run time (uploads, caches) are data, never programs.
+		if _, err := run("zfs", "create", "-p", "-o", "refquota="+quota, "-o", "exec=off", "-o", "setuid=off", ds); err != nil {
+			return err
+		}
+		dir, err := zfsMountpoint(ds)
+		if err != nil {
+			return err
+		}
+		if err := os.Chown(dir, svcUID, svcUID); err != nil {
+			return err
+		}
+		return os.Chmod(dir, 0o750)
+	}
+	current, err := run("zfs", "get", "-Hp", "-o", "value", "refquota", ds)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(current) != quota {
+		_, err = run("zfs", "set", "refquota="+quota, ds)
+	}
+	return err
+}
+
+// cellError is a cell failure whose message the service's owner can act on.
+type cellError struct{ msg string }
+
+func (e *cellError) Error() string { return e.msg }
+
+// prepareMountPoint makes sure /srv/<path> in the checkout is a real directory, creating it
+// if needed. fstab mounts are resolved on the host, so a symlink anywhere on the path (a
+// repository with uploads -> /etc) would mount the volume over a host directory.
+func prepareMountPoint(repoDir, rel string) error {
+	dir := repoDir
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return &cellError{fmt.Sprintf("The volume path %s isn't valid.", rel)}
+		}
+		dir = filepath.Join(dir, seg)
+		fi, err := os.Lstat(dir)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case fi.Mode()&os.ModeSymlink != 0:
+			return &cellError{fmt.Sprintf("The volume can't be mounted at %s: the repository has a symlink there.", rel)}
+		case !fi.IsDir():
+			return &cellError{fmt.Sprintf("The volume can't be mounted at %s: the repository has a file there.", rel)}
+		}
+	}
+	return nil
+}
+
+// volumeMounts returns the fstab lines that mount a cell's volumes into its jail root.
+func (a *Agent) volumeMounts(cell api.Cell, repoDir, root string) (string, error) {
+	var b strings.Builder
+	for _, v := range cell.Volumes {
+		ds := a.volumeDataset(v.NamespaceID, v.ID)
+		if !zfsExists(ds) {
+			return "", &cellError{"The service's volume isn't ready yet."}
+		}
+		src, err := zfsMountpoint(ds)
+		if err != nil {
+			return "", err
+		}
+		if err := prepareMountPoint(repoDir, v.Path); err != nil {
+			return "", err
+		}
+		// The dataset's exec=off doesn't carry over to a nullfs mount of it: say it again here.
+		fmt.Fprintf(&b, "%s\t%s/srv/%s\tnullfs\trw,noexec,nosuid\t0\t0\n", src, root, v.Path)
+	}
+	return b.String(), nil
+}

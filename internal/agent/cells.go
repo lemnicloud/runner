@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -71,8 +72,13 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 		}
 		if err := a.ensureCell(snap, cell, rv); err != nil {
 			a.log.Error("cell failed", "service", cell.ServiceName, "cell", cell.ID, "error", err)
-			// The details are for operators; the service's owner can't act on them.
-			a.reportCell(ctx, cell.ID, api.CellStatus{ActualState: "failed", LastExitReason: "The cell couldn't be started. If this keeps happening, contact your administrator."})
+			// The details are for operators, except the few the service's owner can act on.
+			reason := "The cell couldn't be started. If this keeps happening, contact your administrator."
+			var ce *cellError
+			if errors.As(err, &ce) {
+				reason = ce.msg
+			}
+			a.reportCell(ctx, cell.ID, api.CellStatus{ActualState: "failed", LastExitReason: reason})
 			continue
 		}
 		lc := a.state.Cells[cell.ID]
@@ -265,8 +271,13 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 		return err
 	}
 
-	fstab := fmt.Sprintf("%s\t%s/srv\tnullfs\tro\t0\t0\n%s\t%s/var/log/angel\tnullfs\trw\t0\t0\n%s\t%s/var/run\tnullfs\trw\t0\t0\n",
-		repo, root, a.logDir(id), root, privateDir(id), root)
+	// /srv first, then the volumes on top of it, then the log and private directories.
+	volumes, err := a.volumeMounts(cell, repo, root)
+	if err != nil {
+		return err
+	}
+	fstab := fmt.Sprintf("%s\t%s/srv\tnullfs\tro\t0\t0\n%s%s\t%s/var/log/angel\tnullfs\trw\t0\t0\n%s\t%s/var/run\tnullfs\trw\t0\t0\n",
+		repo, root, volumes, a.logDir(id), root, privateDir(id), root)
 	if err := os.WriteFile(a.fstabPath(id), []byte(fstab), 0o600); err != nil {
 		return err
 	}

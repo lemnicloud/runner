@@ -37,10 +37,12 @@ type Agent struct {
 	state    *state
 	reported map[string]api.CellStatus
 	done     map[string]bool // releases already checked out, so a stale snapshot doesn't redo them
+	// Last status sent per volume, so unchanged volumes aren't reported every pass.
+	reportedVolumes map[string]api.VolumeStatus
 }
 
 func New(cfg *Config, log *slog.Logger) *Agent {
-	return &Agent{cfg: cfg, log: log, client: newClient(cfg.BackendURL), reported: map[string]api.CellStatus{}, done: map[string]bool{}}
+	return &Agent{cfg: cfg, log: log, client: newClient(cfg.BackendURL), reported: map[string]api.CellStatus{}, done: map[string]bool{}, reportedVolumes: map[string]api.VolumeStatus{}}
 }
 
 func (a *Agent) Run(ctx context.Context) error {
@@ -166,6 +168,7 @@ func (a *Agent) reconcile(ctx context.Context, snap *api.WatchResponse) {
 
 	a.reconcileRuntimes(ctx, snap)
 	a.reconcileReleases(ctx, snap)
+	a.reconcileVolumes(ctx, snap) // before cells, which mount them
 	a.reconcileCells(ctx, snap)
 
 	a.applied.Store(snap.Revision)
