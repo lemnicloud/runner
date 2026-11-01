@@ -1,0 +1,332 @@
+- hosts: localhost
+  connection: local
+  become: true
+  vars:
+    acr_root: /data/srv/apps/angelcloud-runner.service
+    acr_bin: "{{ acr_root }}/bin/angelcloud-runner"   # built elsewhere: GOOS=freebsd go build
+    acr_conf: "{{ acr_root }}/conf"
+    acr_log_dir: /data/log/angelcloud
+    acr_backend_url: http://127.0.0.1:3000
+    acr_name: "{{ ansible_hostname }}"                 # unique per runner
+    acr_private_address: "{{ ansible_default_ipv4.address | default('') }}"
+    acr_zfs_dataset: zroot/angelcloud
+    acr_pf_conf: /data/etc/pf.conf
+    acr_resolver: 100.96.0.53                          # the cells' DNS resolver, on lo1
+    acr_zfs_arc_max: ""                                # bytes; set to cap the ARC (count it in the pool's reserved memory)
+
+  # angelcloud's runner: runs cells (one jail each) from the backend's desired state.
+  # Copy the binary to bin/, put the pool's join token in join-token (0600) for the first
+  # registration, then run this playbook. The pf changes are validated but not loaded:
+  # reload pf yourself when it suits (see the last task).
+  tasks:
+    # --- Files ---
+    - name: Create dirs
+      ansible.builtin.file:
+        state: directory
+        path: "{{ item.path }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ acr_root }}/bin", mode: "0755" }
+        - { path: "{{ acr_conf }}", mode: "0755" }
+        - { path: "{{ acr_conf }}/unbound", mode: "0755" }
+        - { path: "{{ acr_root }}/data", mode: "0700" }
+        - { path: "{{ acr_root }}/jails", mode: "0700" }       # generated jail.conf/fstab/rctl per cell
+        - { path: "{{ acr_log_dir }}", mode: "0755" }
+        - { path: "{{ acr_log_dir }}/cells", mode: "0700" }    # each cell's service.log
+
+    - name: Check binary
+      ansible.builtin.stat:
+        path: "{{ acr_bin }}"
+        checksum_algorithm: sha256
+      register: acr_bin_stat
+
+    - name: Stop until the binary is in place
+      ansible.builtin.fail:
+        msg: "Copy angelcloud-runner (built for this host: GOOS=freebsd) to {{ acr_bin }}, then run this playbook again."
+      when: not acr_bin_stat.stat.exists
+
+    - name: Make binary executable
+      ansible.builtin.file:
+        path: "{{ acr_bin }}"
+        mode: "0755"
+
+    - name: Record deployed binary
+      ansible.builtin.copy:
+        dest: "{{ acr_bin }}.deployed"
+        content: "{{ acr_bin_stat.stat.checksum }}\n"
+        mode: "0644"
+      notify: Restart angelcloud_runner
+
+    # --- Kernel and devices ---
+    - name: Cap the ZFS ARC
+      ansible.posix.sysctl:
+        name: vfs.zfs.arc.max
+        value: "{{ acr_zfs_arc_max }}"
+        sysctl_file: /etc/sysctl.conf.local
+        reload: true
+      when: acr_zfs_arc_max | string | length > 0
+
+    # Cells see only the basic devices (null, zero, random, std*, ...).
+    - name: devfs ruleset for cells
+      ansible.builtin.blockinfile:
+        path: /etc/devfs.rules
+        create: true
+        mode: "0644"
+        marker: "# {mark} ANSIBLE MANAGED: angelcloud"
+        block: |
+          [angel_jail=10]
+          add include $devfsrules_hide_all
+          add include $devfsrules_unhide_basic
+      notify: Restart devfs
+
+    # Cell environment files hold secrets: memory only, never on ZFS.
+    - name: tmpfs for cell environments
+      ansible.posix.mount:
+        path: /var/run/angel
+        src: tmpfs
+        fstype: tmpfs
+        opts: rw,mode=0700
+        dump: "0"
+        passno: "0"
+        state: mounted
+
+    # --- Storage ---
+    - name: Create the ZFS dataset
+      ansible.builtin.shell: |
+        zfs list -H -o name {{ acr_zfs_dataset | quote }} >/dev/null 2>&1 && exit 0
+        zfs create -o compression=zstd -o atime=off -o setuid=off \
+          -o mountpoint={{ (acr_root ~ '/zfs') | quote }} {{ acr_zfs_dataset | quote }} && exit 99
+      register: acr_zfs
+      changed_when: acr_zfs.rc == 99
+      failed_when: acr_zfs.rc not in [0, 99]
+
+    # --- Cell DNS resolver (the unbound package; the host's own DNS is untouched) ---
+    - name: Configure lo1 for the resolver
+      community.general.sysrc:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        state: "{{ item.state }}"
+      loop:
+        - { name: cloned_interfaces, value: lo1, state: value_present }
+        - { name: ifconfig_lo1, value: "inet {{ acr_resolver }}/32", state: present }
+
+    - name: Bring up lo1
+      ansible.builtin.shell: |
+        ifconfig lo1 >/dev/null 2>&1 && exit 0
+        ifconfig lo1 create inet {{ acr_resolver }}/32 up && exit 99
+      register: acr_lo1
+      changed_when: acr_lo1.rc == 99
+      failed_when: acr_lo1.rc not in [0, 99]
+
+    - name: Install unbound
+      community.general.pkgng:
+        state: latest
+        name:
+          - unbound
+
+    - name: Write unbound config
+      ansible.builtin.copy:
+        dest: "{{ acr_conf }}/unbound/unbound.conf"
+        mode: "0644"
+        content: |
+          # Managed by Ansible. The cells' resolver: answers only cells (100.96.0.0/11) on
+          # {{ acr_resolver }}; angel-networks.conf is written by the runner (networks' private DNS).
+          server:
+              username: unbound
+              directory: "{{ acr_conf }}/unbound"
+              chroot: ""
+              pidfile: "/var/run/unbound.pid"
+              interface: {{ acr_resolver }}
+              access-control: 0.0.0.0/0 refuse
+              access-control: 100.96.0.0/11 allow
+              auto-trust-anchor-file: "{{ acr_conf }}/unbound/root.key"
+              hide-identity: yes
+              hide-version: yes
+              ip-ratelimit: 200
+
+          remote-control:
+              control-enable: yes
+              control-interface: /var/run/unbound.ctl
+              control-use-cert: no
+
+          include: "{{ acr_conf }}/unbound/angel-networks.conf"
+      notify: Restart unbound
+
+    - name: Create the networks' DNS file if missing
+      ansible.builtin.copy:
+        dest: "{{ acr_conf }}/unbound/angel-networks.conf"
+        content: ""
+        mode: "0644"
+        force: false
+
+    - name: Fetch the DNSSEC root key
+      ansible.builtin.command:
+        cmd: unbound-anchor -a {{ (acr_conf ~ '/unbound/root.key') | quote }}
+        creates: "{{ acr_conf }}/unbound/root.key"
+      register: acr_anchor
+      failed_when: acr_anchor.rc not in [0, 1]   # 1: the key was written or updated
+
+    - name: Let unbound update the root key
+      ansible.builtin.file:
+        path: "{{ acr_conf }}/unbound/root.key"
+        owner: unbound
+        group: unbound
+        mode: "0644"
+
+    # The runner calls this with "reload" after rewriting angel-networks.conf.
+    - name: Install unbound-control wrapper
+      ansible.builtin.copy:
+        dest: "{{ acr_root }}/bin/unbound-control"
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          exec /usr/local/sbin/unbound-control -c {{ (acr_conf ~ '/unbound/unbound.conf') | quote }} "$@"
+
+    - name: Point unbound at its config
+      community.general.sysrc:
+        name: unbound_config
+        value: "{{ acr_conf }}/unbound/unbound.conf"
+      notify: Restart unbound
+
+    - name: Enable and start unbound
+      ansible.builtin.service:
+        state: started
+        name: unbound
+        enabled: true
+
+    # --- Firewall ---
+    # Translation rules must come before filter rules: this block goes right before "# filtering".
+    - name: pf NAT for cells
+      ansible.builtin.blockinfile:
+        path: "{{ acr_pf_conf }}"
+        marker: "# {mark} ANSIBLE MANAGED: angelcloud nat"
+        insertbefore: '^# filtering'
+        block: |
+          nat on $ext_if inet from 100.96.0.0/11 to any -> ($ext_if)
+        validate: /sbin/pfctl -nf %s
+      register: acr_pf_nat
+
+    - name: pf rules for cells
+      ansible.builtin.blockinfile:
+        path: "{{ acr_pf_conf }}"
+        marker: "# {mark} ANSIBLE MANAGED: angelcloud cells"
+        insertafter: EOF
+        block: |
+          # Cells' host-side interfaces are in group "angel": default deny, anti-spoofing, DNS to
+          # the cell resolver, nothing private (LAN, VPN, containers, other cells, the host).
+          # Per-cell anchors, written by the runner, allow egress and the edge to the cell's port.
+          block log on angel
+          block in quick log on angel from urpf-failed
+          pass in quick on angel proto { udp tcp } to {{ acr_resolver }} port 53
+          block in quick log on angel to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 }
+          anchor "angel/*"
+          # Cell-to-cell traffic inside a network crosses bridges in group "angelnet".
+          pass quick on angelnet
+        validate: /sbin/pfctl -nf %s
+      register: acr_pf_cells
+
+    # --- Runner ---
+    - name: Check registration
+      ansible.builtin.stat:
+        path: "{{ acr_root }}/data/runner.cred"
+      register: acr_cred
+
+    - name: Read join token
+      ansible.builtin.slurp:
+        src: "{{ acr_root }}/join-token"
+      register: acr_join_token
+      failed_when: false
+      when: not acr_cred.stat.exists
+
+    - name: Stop until there is a join token
+      ansible.builtin.fail:
+        msg: >-
+          Put the pool's join token in {{ acr_root }}/join-token (mode 0600) for the runner's
+          first registration, then run this playbook again.
+      when: not acr_cred.stat.exists and (acr_join_token.content is not defined)
+
+    - name: Write runner config
+      ansible.builtin.copy:
+        dest: "{{ acr_conf }}/runner.json"
+        mode: "0600"
+        content: "{{ acr_config | to_nice_json }}\n"
+      vars:
+        acr_config:
+          backend_url: "{{ acr_backend_url }}"
+          name: "{{ acr_name }}"
+          join_token: "{{ (acr_join_token.content | default('') | b64decode | trim) if not acr_cred.stat.exists else '' }}"
+          credentials_file: "{{ acr_root }}/data/runner.cred"
+          state_file: "{{ acr_root }}/data/runner.state"
+          zfs_prefix: "{{ acr_zfs_dataset }}"
+          private_address: "{{ acr_private_address }}"
+          dns_conf_file: "{{ acr_conf }}/unbound/angel-networks.conf"
+          dns_control: "{{ acr_root }}/bin/unbound-control"
+          cell_log_dir: "{{ acr_log_dir }}/cells"
+          jail_conf_dir: "{{ acr_root }}/jails"
+      notify: Restart angelcloud_runner
+
+    - name: Install rc script
+      ansible.builtin.copy:
+        dest: /usr/local/etc/rc.d/angelcloud_runner
+        mode: "0755"
+        content: |
+          #!/bin/sh
+
+          # PROVIDE: angelcloud_runner
+          # REQUIRE: LOGIN NETWORKING pf zfs unbound
+          # KEYWORD: shutdown
+
+          # Managed by Ansible. Restarting the runner leaves running cells alone.
+
+          . /etc/rc.subr
+
+          name=angelcloud_runner
+          rcvar=angelcloud_runner_enable
+          desc="angelcloud runner"
+
+          load_rc_config $name
+
+          : ${angelcloud_runner_enable:=NO}
+          : ${angelcloud_runner_config:="{{ acr_conf }}/runner.json"}
+          : ${angelcloud_runner_logfile:="{{ acr_log_dir }}/runner.log"}
+
+          pidfile="/var/run/${name}.pid"
+          procname="/usr/sbin/daemon"
+          command="/usr/sbin/daemon"
+          command_args="-f -r -R 5 -P ${pidfile} -o ${angelcloud_runner_logfile} -- {{ acr_bin }} -c ${angelcloud_runner_config}"
+
+          required_files="${angelcloud_runner_config} {{ acr_bin }}"
+
+          run_rc_command "$1"
+      notify: Restart angelcloud_runner
+
+    - name: Enable and start angelcloud_runner
+      ansible.builtin.service:
+        state: started
+        name: angelcloud_runner
+        enabled: true
+
+    - name: Reload pf when ready
+      ansible.builtin.debug:
+        msg: >-
+          {{ acr_pf_conf }} changed and passed pfctl -n. It isn't loaded yet: reloading also
+          resets tables defined in it (podman's <cni-nat>), so pick a moment and run
+          `pfctl -f {{ acr_pf_conf }}`, then restart podman containers if their egress breaks.
+          Cells can't reach the internet or DNS until then.
+      when: acr_pf_nat.changed or acr_pf_cells.changed
+
+  handlers:
+    - name: Restart devfs
+      ansible.builtin.service:
+        name: devfs
+        state: restarted
+
+    - name: Restart unbound
+      ansible.builtin.service:
+        name: unbound
+        state: restarted
+
+    - name: Restart angelcloud_runner
+      ansible.builtin.service:
+        name: angelcloud_runner
+        state: restarted

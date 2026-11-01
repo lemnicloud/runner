@@ -17,10 +17,11 @@ import (
 // Host paths for one cell. The private dir is on tmpfs (/var/run/angel), so environment
 // variables, which include secrets, never touch ZFS. It is mounted at /var/run inside the
 // jail, readable by root only: the cell's process gets its environment, not the file.
-func privateDir(id string) string { return "/var/run/angel/" + id }
-func logDir(id string) string     { return "/var/log/angel/" + id }
-func confPath(id string) string   { return "/var/db/angel/jails/" + id + ".conf" }
-func fstabPath(id string) string  { return "/var/db/angel/jails/" + id + ".fstab" }
+// Logs and jail configs go where the runner's config says (cell_log_dir, jail_conf_dir).
+func privateDir(id string) string           { return "/var/run/angel/" + id }
+func (a *Agent) logDir(id string) string    { return filepath.Join(a.cfg.CellLogDir, id) }
+func (a *Agent) confPath(id string) string  { return filepath.Join(a.cfg.JailConfDir, id+".conf") }
+func (a *Agent) fstabPath(id string) string { return filepath.Join(a.cfg.JailConfDir, id+".fstab") }
 
 // Every start of a cell's jail is a new generation with its own jail name and dataset,
 // so a restart never waits for the previous jail to finish dying.
@@ -175,7 +176,7 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 	if err != nil {
 		return fmt.Errorf("service repository: %w", err)
 	}
-	for _, d := range []string{privateDir(id), logDir(id), filepath.Dir(confPath(id))} {
+	for _, d := range []string{privateDir(id), a.logDir(id), filepath.Dir(a.confPath(id))} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return err
 		}
@@ -259,14 +260,14 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 	for _, r := range rctl {
 		fmt.Fprintf(&rctlScript, "rctl -a jail:%s:%s\n", name, r)
 	}
-	rctlPath := filepath.Join(filepath.Dir(confPath(id)), id+".rctl")
+	rctlPath := filepath.Join(filepath.Dir(a.confPath(id)), id+".rctl")
 	if err := os.WriteFile(rctlPath, []byte(rctlScript.String()), 0o700); err != nil {
 		return err
 	}
 
 	fstab := fmt.Sprintf("%s\t%s/srv\tnullfs\tro\t0\t0\n%s\t%s/var/log/angel\tnullfs\trw\t0\t0\n%s\t%s/var/run\tnullfs\trw\t0\t0\n",
-		repo, root, logDir(id), root, privateDir(id), root)
-	if err := os.WriteFile(fstabPath(id), []byte(fstab), 0o600); err != nil {
+		repo, root, a.logDir(id), root, privateDir(id), root)
+	if err := os.WriteFile(a.fstabPath(id), []byte(fstab), 0o600); err != nil {
 		return err
 	}
 
@@ -294,8 +295,8 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 	exec.poststop = "/sbin/ifconfig %sa destroy";
 %s	exec.consolelog = "%s/console.log";
 }
-`, name, root, cell.ServiceName, ep, fstabPath(id), rctlPath, ep, networkConf, logDir(id))
-	if err := os.WriteFile(confPath(id), []byte(conf), 0o600); err != nil {
+`, name, root, cell.ServiceName, ep, a.fstabPath(id), rctlPath, ep, networkConf, a.logDir(id))
+	if err := os.WriteFile(a.confPath(id), []byte(conf), 0o600); err != nil {
 		return err
 	}
 
@@ -331,7 +332,7 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 		}
 	}
 
-	if _, err := run("jail", "-f", confPath(id), "-c", name); err != nil {
+	if _, err := run("jail", "-f", a.confPath(id), "-c", name); err != nil {
 		return err
 	}
 	lc.StartedAt = time.Now()
@@ -348,7 +349,7 @@ func (a *Agent) stopCell(id string) error {
 	}
 	name := jailName(id, lc.Generation)
 	if jailRunning(name) {
-		if _, err := run("jail", "-f", confPath(id), "-r", name); err != nil {
+		if _, err := run("jail", "-f", a.confPath(id), "-r", name); err != nil {
 			return err
 		}
 	}
@@ -381,10 +382,10 @@ func (a *Agent) destroyCell(id string) error {
 		return err
 	}
 	_ = os.RemoveAll(privateDir(id))
-	_ = os.RemoveAll(logDir(id))
-	_ = os.Remove(confPath(id))
-	_ = os.Remove(fstabPath(id))
-	_ = os.Remove(filepath.Join(filepath.Dir(confPath(id)), id+".rctl"))
+	_ = os.RemoveAll(a.logDir(id))
+	_ = os.Remove(a.confPath(id))
+	_ = os.Remove(a.fstabPath(id))
+	_ = os.Remove(filepath.Join(filepath.Dir(a.confPath(id)), id+".rctl"))
 	delete(a.state.Cells, id)
 	delete(a.reported, id)
 	a.log.Info("cell removed", "cell", id)

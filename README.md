@@ -8,6 +8,22 @@ Design docs live in the `docs` repository.
 
 An admin prepares each host once; after that the runner manages everything per cell. The files referenced here are in [`etc/`](etc). Requires FreeBSD 15 with ZFS.
 
+On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use [`deploy/angelcloud-runner.service/`](deploy/angelcloud-runner.service/ansible.yaml) instead of the steps below. Copy the folder there, add the binary to `bin/` and the pool's join token to `join-token` (`0600`), and run its `ansible.yaml`. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, the `unbound` package as the cells' resolver (the host's own DNS is untouched), the ZFS dataset (mounted in the folder), the pf blocks (checked with `pfctl -n` but not loaded: reloading pf also resets tables defined in `pf.conf`, so you pick the moment), and the `angelcloud_runner` service. Logs go to `/data/log/angelcloud/`, cell logs to `/data/log/angelcloud/cells/`.
+
+### Settings in `runner.json`
+
+| Key | Default | |
+|---|---|---|
+| `backend_url`, `name`, `join_token` | | Required; the join token is only used for the first registration |
+| `credentials_file`, `state_file` | `/var/db/angelcloud/runner.cred`, `.state` | |
+| `zfs_prefix` | `zroot/angelcloud` | |
+| `private_address` | | |
+| `dns_conf_file`, `dns_control` | `/var/unbound/conf.d/angel-networks.conf`, `local-unbound-control` | Networks' private DNS: the file the runner writes, and the command it runs with `reload` |
+| `cell_log_dir` | `/var/log/angel` | One directory per cell, mounted at `/var/log/angel` inside it |
+| `jail_conf_dir` | `/var/db/angel/jails` | Generated `jail.conf`, fstab and rctl files per cell. Set it before the first cell starts: stopping a cell reads its config from here |
+
+Cell environment files always live on the `/var/run/angel` tmpfs: they hold secrets.
+
 ### 1. Kernel and sysctls
 
 ```sh
