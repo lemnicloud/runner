@@ -1,11 +1,13 @@
 package agent
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -125,5 +127,20 @@ func TestBuildHelpers(t *testing.T) {
 	exit := exec.Command("sh", "-c", "exit 3").Run()
 	if msg := buildMessage(exit); !strings.Contains(msg, "exit status 3") {
 		t.Errorf("exit message = %q", msg)
+	}
+}
+
+func TestRctlRules(t *testing.T) {
+	got := rctlRules(json.RawMessage(`{"cpu": 0.5, "memory_mb": 256, "disk_read_mbps": 20, "disk_write_mbps": 10, "disk_write_iops": 200}`))
+	for _, want := range []string{"pcpu:deny=50", "memoryuse:sigkill=256M", "readbps:throttle=20m", "writebps:throttle=10m", "writeiops:throttle=200"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("rules %v lack %s", got, want)
+		}
+	}
+	// No disk limits on the tier: no disk rules.
+	for _, r := range rctlRules(json.RawMessage(`{"cpu": 0.5, "memory_mb": 256}`)) {
+		if strings.Contains(r, "bps") || strings.Contains(r, "iops") {
+			t.Errorf("unexpected rule %s", r)
+		}
 	}
 }
