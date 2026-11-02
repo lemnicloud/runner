@@ -68,6 +68,25 @@
         reload: true
       when: acr_zfs_arc_max | string | length > 0
 
+    # Per-cell network caps. Loaded now, and at every boot.
+    - name: Load dummynet at boot
+      ansible.builtin.lineinfile:
+        path: /boot/loader.conf
+        create: true
+        mode: "0644"
+        regexp: '^dummynet_load='
+        line: dummynet_load="YES"
+
+    - name: See if dummynet is loaded
+      ansible.builtin.command: kldstat -q -m dummynet
+      register: acr_dummynet_loaded
+      changed_when: false
+      failed_when: false
+
+    - name: Load dummynet
+      ansible.builtin.command: kldload dummynet
+      when: acr_dummynet_loaded.rc != 0
+
     # Cells see only the basic devices (null, zero, random, std*, ...).
     - name: devfs ruleset for cells
       ansible.builtin.blockinfile:

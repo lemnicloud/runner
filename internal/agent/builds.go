@@ -175,7 +175,8 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 `, name, root, ep, fstab, rctl, ep)), 0o600); err != nil {
 		return "", err
 	}
-	if err := platformLink(subnet, index, name, 0); err != nil {
+	up, down := netBandwidth(rel.BuildResources)
+	if err := platformLink(subnet, index, name, 0, up, down); err != nil {
 		return "", err
 	}
 	if _, err := run("jail", "-f", conf, "-c", name); err != nil {
@@ -210,6 +211,7 @@ func (a *Agent) teardownBuild(releaseID string, index int) string {
 	}
 	_, _ = run("rctl", "-r", "jail:"+name)
 	_, _ = run("pfctl", "-a", "angel/"+name, "-F", "rules")
+	deletePipes(index)
 	_, _ = run("ifconfig", epair(index)+"a", "destroy")
 	for _, f := range []string{".conf", ".fstab", ".rctl"} {
 		_ = os.Remove(filepath.Join(a.cfg.JailConfDir, name+f))

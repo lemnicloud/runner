@@ -1,6 +1,6 @@
 # angelcloud runner
 
-Agent on each FreeBSD host: builds runtimes (defined in the backend's `runtimes` collection) into ZFS templates, checks out services from git into ZFS datasets and runs their build scripts in throwaway build jails, and reconciles desired state from the backend into cells, one jail each (ZFS clones, VNET, rctl limits including disk throttles, pf, network bridges, private DNS). It also creates, resizes, mounts and destroys volumes, injects environment variables, captures logs, and destroys runtime templates the backend retires.
+Agent on each FreeBSD host: builds runtimes (defined in the backend's `runtimes` collection) into ZFS templates, checks out services from git into ZFS datasets and runs their build scripts in throwaway build jails, and reconciles desired state from the backend into cells, one jail each (ZFS clones, VNET, rctl limits including disk throttles, dummynet bandwidth caps, pf, network bridges, private DNS). It also creates, resizes, mounts and destroys volumes, injects environment variables, captures logs, and destroys runtime templates the backend retires.
 
 Design docs live in the `docs` repository.
 
@@ -8,7 +8,7 @@ Design docs live in the `docs` repository.
 
 An admin prepares each host once; after that the runner manages everything per cell. The files referenced here are in [`etc/`](etc). Requires FreeBSD 15 with ZFS.
 
-On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use [`deploy/angelcloud-runner.service/`](deploy/angelcloud-runner.service/ansible.yaml) instead of the steps below. Copy the folder there, add the binary to `bin/` and the pool's join token to `join-token` (`0600`), and run its `ansible.yaml`. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, the `unbound` package as the cells' resolver (the host's own DNS is untouched), the ZFS dataset (mounted in the folder), the pf blocks (checked with `pfctl -n` but not loaded: reloading pf also resets tables defined in `pf.conf`, so you pick the moment), and the `angelcloud_runner` service. Logs go to `/data/log/angelcloud/`, cell logs to `/data/log/angelcloud/cells/`.
+On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use [`deploy/angelcloud-runner.service/`](deploy/angelcloud-runner.service/ansible.yaml) instead of the steps below. Copy the folder there, add the binary to `bin/` and the pool's join token to `join-token` (`0600`), and run its `ansible.yaml`. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, the `unbound` package as the cells' resolver (the host's own DNS is untouched), the ZFS dataset (mounted in the folder), the pf blocks (checked with `pfctl -n` but not loaded: reloading pf also resets tables defined in `pf.conf`, so you pick the moment), and the `angelcloud_runner` service. It also writes `dummynet_load="YES"` to `/boot/loader.conf` and loads dummynet immediately, so per-cell network caps survive a reboot without one now. Logs go to `/data/log/angelcloud/`, cell logs to `/data/log/angelcloud/cells/`.
 
 ### Settings in `runner.json`
 
@@ -28,6 +28,7 @@ Cell environment files always live on the `/var/run/angel` tmpfs: they hold secr
 
 ```sh
 echo 'kern.racct.enable=1' >> /boot/loader.conf     # rctl (needs a reboot)
+echo 'dummynet_load="YES"' >> /boot/loader.conf     # network caps; the runner loads dummynet on demand, this keeps it after a reboot
 cat >> /etc/sysctl.conf.local <<'EOF'
 security.bsd.see_other_uids=0
 security.bsd.unprivileged_read_msgbuf=0
@@ -86,7 +87,7 @@ In `runner.json`, set the backend URL, a unique runner name, and a join token fo
 | | Changes | When |
 |---|---|---|
 | `/etc/pf.conf` | The admin, once | At host setup. The backend never touches pf, and the runner never edits this file. |
-| `angel/<jail>` anchors | The runner | When a cell starts: allow its egress, and let the edge reach its web port. Flushed when the cell stops. |
+| `angel/<jail>` anchors | The runner | When a cell starts: allow its egress, and let the edge reach its web port, through the tier's dummynet pipes when it sets network caps. Flushed when the cell stops, and the pipes are deleted. |
 | Network bridges (`angnet*`) and interfaces (`ajn*`), in group `angelnet` | The runner | When a cell in a network starts or stops. The `angel` rules don't apply to them (see below). |
 | `/var/unbound/conf.d/angel-networks.conf` | The runner | When a network's healthy cells change; then it reloads the resolver. |
 

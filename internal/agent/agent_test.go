@@ -147,6 +147,46 @@ func TestBuildHelpers(t *testing.T) {
 	}
 }
 
+func TestNetworkCaps(t *testing.T) {
+	up, down := pipesFor(11)
+	if up != 23 || down != 24 {
+		t.Errorf("pipesFor(11) = %d, %d", up, down)
+	}
+	if bwArg(0) != "0" || bwArg(100) != "100Mbit/s" {
+		t.Errorf("bwArg = %q, %q", bwArg(0), bwArg(100))
+	}
+	gotUp, gotDown := netBandwidth(json.RawMessage(`{"net_up_mbps":100}`))
+	if gotUp != 100 || gotDown != 0 {
+		t.Errorf("one cap = %d up, %d down", gotUp, gotDown)
+	}
+	if u, d := netBandwidth(json.RawMessage(`{"net_up_mbps":-5,"net_down_mbps":40}`)); u != 0 || d != 40 {
+		t.Errorf("negative cap = %d up, %d down", u, d)
+	}
+	cfg := pipeConfig(23, 0)
+	if strings.Join(cfg, " ") != "pipe 23 config bw 0 queue 256KB" {
+		t.Errorf("unlimited pipe = %v", cfg)
+	}
+	del := deletePipeArgs(11)
+	if len(del) != 2 || strings.Join(del[0], " ") != "pipe delete 23" || strings.Join(del[1], " ") != "pipe delete 24" {
+		t.Errorf("delete args = %v", del)
+	}
+
+	const ep, host, jailIP = "aj11", "100.96.1.22", "100.96.1.23"
+	plain := anchorRules(ep, host, jailIP, 3000, 0, 0)
+	if plain != "pass in quick on aj11a inet to any keep state\n"+
+		"pass out quick on aj11a inet proto tcp from 100.96.1.22 to 100.96.1.23 port 3000\n" {
+		t.Errorf("uncapped rules =\n%s", plain)
+	}
+	capped := anchorRules(ep, host, jailIP, 3000, 23, 24)
+	if !strings.Contains(capped, "keep state dnpipe (23, 24)\n") || !strings.Contains(capped, "port 3000 dnpipe (24, 23)\n") {
+		t.Errorf("capped rules =\n%s", capped)
+	}
+	worker := anchorRules(ep, host, jailIP, 0, 23, 24)
+	if strings.Contains(worker, "pass out") || !strings.Contains(worker, "dnpipe (23, 24)") {
+		t.Errorf("worker rules =\n%s", worker)
+	}
+}
+
 func TestRctlRules(t *testing.T) {
 	got := rctlRules(json.RawMessage(`{"cpu": 0.5, "memory_mb": 256, "disk_read_mbps": 20, "disk_write_mbps": 10}`))
 	for _, want := range []string{"pcpu:deny=50", "memoryuse:sigkill=256M", "readbps:throttle=20m", "writebps:throttle=10m"} {

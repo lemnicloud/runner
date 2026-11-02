@@ -304,7 +304,8 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 		return err
 	}
 
-	if err := platformLink(snap.Runner.JailSubnet, lc.Index, name, cell.Port); err != nil {
+	up, down := netBandwidth(cell.PlacedResources)
+	if err := platformLink(snap.Runner.JailSubnet, lc.Index, name, cell.Port, up, down); err != nil {
 		return err
 	}
 	if cell.Network != nil {
@@ -360,8 +361,11 @@ func rctlRules(raw json.RawMessage) []string {
 
 // platformLink gives a jail its routed /31 on the platform network: an epair whose host
 // side is in the "angel" group. pf's main ruleset holds the shared policy; the jail's anchor
-// only lets it out, and the edge (the host) in to its port when it has one.
-func platformLink(subnet string, index int, jail string, port int) error {
+// only lets it out, and the edge (the host) in to its port when it has one. upMbit and
+// downMbit are the tier's hard caps in Mbit/s; 0 is unlimited. When either is set, the
+// anchor sends that traffic through the jail's dummynet pipes. Private networks are a
+// different interface and aren't capped.
+func platformLink(subnet string, index int, jail string, port, upMbit, downMbit int) error {
 	ep := epair(index)
 	hostIP, jailIP := addresses(subnet, index)
 	if _, err := run("ifconfig", ep+"a"); err == nil {
@@ -381,12 +385,20 @@ func platformLink(subnet string, index int, jail string, port int) error {
 	if _, err := run("ifconfig", ep+"a", "inet", hostIP+"/31", "group", "angel", "up"); err != nil {
 		return err
 	}
-	rules := fmt.Sprintf("pass in quick on %sa inet to any keep state\n", ep)
-	if port > 0 {
-		rules += fmt.Sprintf("pass out quick on %sa inet proto tcp from %s to %s port %d\n", ep, hostIP, jailIP, port)
+	upPipe, downPipe := 0, 0
+	if upMbit > 0 || downMbit > 0 {
+		if err := configurePipes(index, upMbit, downMbit); err != nil {
+			return err
+		}
+		upPipe, downPipe = pipesFor(index)
 	}
-	_, err = runInput(rules, "pfctl", "-a", "angel/"+jail, "-f", "-")
-	return err
+	if _, err := runInput(anchorRules(ep, hostIP, jailIP, port, upPipe, downPipe), "pfctl", "-a", "angel/"+jail, "-f", "-"); err != nil {
+		if upPipe > 0 {
+			deletePipes(index)
+		}
+		return err
+	}
+	return nil
 }
 
 // stopCell removes a cell's current jail but keeps its address. Its dataset is destroyed
@@ -405,6 +417,7 @@ func (a *Agent) stopCell(id string) error {
 	}
 	_, _ = run("rctl", "-r", "jail:"+name)
 	_, _ = run("pfctl", "-a", "angel/"+name, "-F", "rules")
+	deletePipes(lc.Index)
 	_, _ = run("ifconfig", epair(lc.Index)+"a", "destroy")
 	_, _ = run("ifconfig", netEpair(lc.Index)+"a", "destroy") // its network interface, if any
 	if ds := a.jailDataset(id, lc.Generation); zfsExists(ds) {

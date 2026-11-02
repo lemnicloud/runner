@@ -18,6 +18,8 @@ backup() { [ -e "$1" ] && [ ! -e "$1.orig" ] && cp -p "$1" "$1.orig" || true; }
 
 # rctl needs a boot-time tunable.
 grep -q '^kern.racct.enable=' /boot/loader.conf || echo 'kern.racct.enable=1' >> /boot/loader.conf
+grep -q '^dummynet_load=' /boot/loader.conf || echo 'dummynet_load="YES"' >> /boot/loader.conf
+kldload dummynet 2>/dev/null || true
 
 backup /etc/sysctl.conf.local
 cat > /etc/sysctl.conf.local <<EOF
@@ -85,4 +87,4 @@ if [ "${DEV_VM:-0}" = 1 ]; then
 	resolvconf -u
 fi
 
-echo "host setup done; reboot to enable rctl, pf and lo1"
+echo "host setup done; reboot to enable rctl, dummynet, pf and lo1"
