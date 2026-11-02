@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 // Network caps are dummynet pipes on the cell's platform epair. Private-network
@@ -74,22 +75,44 @@ func applyPipes(index, upMbit, downMbit int) error {
 
 // configurePipes creates the jail's two pipes before pf loads rules that name them.
 // A direction left at 0 is unlimited (dummynet's bw 0), so a tier that sets only one
-// cap still has one rule shape. If dummynet isn't loaded, load it and try once more;
-// dummynet_load="YES" in loader.conf is what keeps it across reboots.
+// cap still has one rule shape.
 func configurePipes(index, upMbit, downMbit int) error {
-	err := applyPipes(index, upMbit, downMbit)
-	if err == nil {
-		return nil
-	}
-	if _, lerr := run("kldload", "dummynet"); lerr != nil {
-		deletePipes(index)
-		return fmt.Errorf("network cap: %w (dummynet_load=\"YES\" in /boot/loader.conf)", err)
+	if err := loadDummynet(); err != nil {
+		return err
 	}
 	if err := applyPipes(index, upMbit, downMbit); err != nil {
 		deletePipes(index)
 		return fmt.Errorf("network cap: %w", err)
 	}
 	return nil
+}
+
+// loadDummynet loads the module when it isn't loaded yet; dummynet_load="YES" in
+// loader.conf is what keeps it across reboots. Two cells starting at once may both try,
+// so a failed load counts if the module is there afterwards.
+//
+// It also turns on io_fast: a packet whose pipe has no backlog goes straight through
+// instead of waiting for the next clock tick. Without it, a cell capped in both directions
+// falls well short of its caps, because the ACKs for one direction wait a tick each in the
+// other direction's pipe. On the dev VM (kern.hz=100), caps of 50 up and 50 down gave 25
+// and 18 Mbit/s without it, and 47 and 48 with it.
+func loadDummynet() error {
+	if !dummynetLoaded() {
+		if _, err := run("kldload", "dummynet"); err != nil && !dummynetLoaded() {
+			return fmt.Errorf("network cap: loading dummynet: %w (dummynet_load=\"YES\" in /boot/loader.conf)", err)
+		}
+	}
+	if out, err := run("sysctl", "-n", "net.inet.ip.dummynet.io_fast"); err != nil || strings.TrimSpace(out) != "1" {
+		if _, err := run("sysctl", "net.inet.ip.dummynet.io_fast=1"); err != nil {
+			return fmt.Errorf("network cap: %w", err)
+		}
+	}
+	return nil
+}
+
+func dummynetLoaded() bool {
+	_, err := run("kldstat", "-q", "-m", "dummynet")
+	return err == nil
 }
 
 func deletePipeArgs(index int) [][]string {

@@ -28,7 +28,7 @@ Cell environment files always live on the `/var/run/angel` tmpfs: they hold secr
 
 ```sh
 echo 'kern.racct.enable=1' >> /boot/loader.conf     # rctl (needs a reboot)
-echo 'dummynet_load="YES"' >> /boot/loader.conf     # network caps; the runner loads dummynet on demand, this keeps it after a reboot
+echo 'dummynet_load="YES"' >> /boot/loader.conf     # network caps; the runner loads dummynet on demand (and sets net.inet.ip.dummynet.io_fast=1), this keeps it after a reboot
 cat >> /etc/sysctl.conf.local <<'EOF'
 security.bsd.see_other_uids=0
 security.bsd.unprivileged_read_msgbuf=0
@@ -105,3 +105,14 @@ pass in on $ext_if proto tcp to port { 80, 443 }   # only on hosts that also run
 ```
 
 plus whatever the host itself needs (SSH, the backend, and across hosts WireGuard on UDP 51820 from peer runners, VXLAN on UDP 4789 only on `wg0`). This variant hasn't been tested on the dev VM yet.
+
+## Checking network caps on a host
+
+`internal/agent/nethost_test.go` (build tag `nethost`, skipped by `go test ./...`) links a throwaway VNET jail with the same code a cell uses, at epair index 100, and measures each direction through the load balancer path and through the internet. Build it for the host and run it there as root; each case is `up:down` in Mbit/s, 0 for none:
+
+```sh
+GOOS=freebsd GOARCH=amd64 go test -c -tags nethost -o agent.test ./internal/agent   # GOARCH=arm64 for an arm64 host
+NETTEST_HOST=1 NETTEST_CASES=0:0,20:50,50:50 ./agent.test -test.run '^TestNetCapsOnHost$' -test.v
+```
+
+It removes its jail, anchor, pipes and interface after each case. Index 100 must be free on the runner.
