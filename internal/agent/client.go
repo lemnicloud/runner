@@ -82,6 +82,12 @@ func (c *client) login(ctx context.Context) error {
 	return nil
 }
 
+func (c *client) tokenValue() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.token
+}
+
 // call makes an authenticated request, logging in again once if the token was refused.
 func (c *client) call(ctx context.Context, method, path string, body, out any) (int, error) {
 	status, err := c.do(ctx, method, path, body, out, true)

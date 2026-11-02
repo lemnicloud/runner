@@ -71,6 +71,7 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	go a.heartbeatLoop(ctx)
 	go a.resyncLoop(ctx)
+	go a.shellLoop(ctx)
 	return a.watchLoop(ctx)
 }
 

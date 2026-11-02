@@ -32,6 +32,12 @@ func TestShellQuote(t *testing.T) {
 	if got := shellQuote(`it's`); got != `'it'\''s'` {
 		t.Errorf("got %s", got)
 	}
+	if got, ok := unshellQuote(shellQuote(`it's`)); !ok || got != `it's` {
+		t.Errorf("unquote = %q %v", got, ok)
+	}
+	if got, ok := unshellQuote(shellQuote("")); !ok || got != "" {
+		t.Errorf("unquote empty = %q %v", got, ok)
+	}
 }
 
 func TestRedactURLs(t *testing.T) {
