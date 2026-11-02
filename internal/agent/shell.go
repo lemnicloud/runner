@@ -62,7 +62,7 @@ func (a *Agent) attachShell(ctx context.Context, offer shellOffer) {
 		a.finishShell(ctx, offer, nil, "The shell didn't start.")
 		return
 	}
-	cmd := exec.Command("jexec", "-U", "svc", jailName(offer.Cell, gen), "/bin/sh", "-c", "cd "+shellQuote(dir)+" && exec "+shellQuote(program)+" -i")
+	cmd := exec.Command("jexec", "-U", "svc", jailName(offer.Cell, gen), "/bin/sh", "-c", "cd "+shellQuote(dir)+" && exec "+shellQuote(program))
 	cmd.Env = shellEnv(privateDir(offer.Cell) + "/env")
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
