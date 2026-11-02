@@ -17,6 +17,7 @@ type shellOffer struct {
 	ID      string `json:"id"`
 	Cell    string `json:"cell"`
 	Workdir string `json:"workdir"`
+	Shell   string `json:"shell"`
 }
 
 // shellLoop asks the backend for a console that is waiting on a cell this runner hosts.
@@ -56,7 +57,12 @@ func (a *Agent) attachShell(ctx context.Context, offer shellOffer) {
 	if !strings.HasPrefix(dir, "/srv") || strings.Contains(dir, "..") {
 		dir = "/srv"
 	}
-	cmd := exec.Command("jexec", "-U", "svc", jailName(offer.Cell, gen), "/bin/sh", "-c", "cd "+shellQuote(dir)+" && exec /bin/sh -i")
+	program := shellProgram(offer.Shell)
+	if program == "" {
+		a.finishShell(ctx, offer, nil, "The shell didn't start.")
+		return
+	}
+	cmd := exec.Command("jexec", "-U", "svc", jailName(offer.Cell, gen), "/bin/sh", "-c", "cd "+shellQuote(dir)+" && exec "+shellQuote(program)+" -i")
 	cmd.Env = shellEnv(privateDir(offer.Cell) + "/env")
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
@@ -146,6 +152,22 @@ func bridgePty(ctx context.Context, conn *websocket.Conn, ptmx *os.File) {
 			}
 		}
 	}
+}
+
+// shellProgram is the runtime's shell. Anything that is not a plain absolute path is refused.
+func shellProgram(path string) string {
+	if path == "" || len(path) > 200 || !strings.HasPrefix(path, "/") || strings.Contains(path, "..") {
+		return ""
+	}
+	for _, r := range path {
+		switch {
+		case r == '/' || r == '.' || r == '_' || r == '-' || r == '+':
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		default:
+			return ""
+		}
+	}
+	return path
 }
 
 func shellEnv(path string) []string {

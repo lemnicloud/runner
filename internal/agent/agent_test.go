@@ -28,6 +28,17 @@ func TestFreeIndexSkipsUsed(t *testing.T) {
 	}
 }
 
+func TestShellProgram(t *testing.T) {
+	if shellProgram("/bin/sh") != "/bin/sh" || shellProgram("/usr/local/bin/bash") != "/usr/local/bin/bash" {
+		t.Fatal("a plain path was refused")
+	}
+	for _, bad := range []string{"", "sh", "/bin/sh -i", "/bin/../sh", "/bin/sh;id"} {
+		if shellProgram(bad) != "" {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
 func TestShellQuote(t *testing.T) {
 	if got := shellQuote(`it's`); got != `'it'\''s'` {
 		t.Errorf("got %s", got)
