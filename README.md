@@ -1,6 +1,6 @@
 # angelcloud runner
 
-Agent on each FreeBSD host: builds runtimes (defined in the backend's `runtimes` collection) into ZFS templates, checks out services from git into ZFS datasets, and reconciles desired state from the backend into cells, one jail each (ZFS clones, VNET, rctl, pf, network bridges, private DNS). Also injects environment variables and captures logs.
+Agent on each FreeBSD host: builds runtimes (defined in the backend's `runtimes` collection) into ZFS templates, checks out services from git into ZFS datasets and runs their build scripts in throwaway build jails, and reconciles desired state from the backend into cells, one jail each (ZFS clones, VNET, rctl limits including disk throttles, pf, network bridges, private DNS). It also creates, resizes, mounts and destroys volumes, injects environment variables, captures logs, and destroys runtime templates the backend retires.
 
 Design docs live in the `docs` repository.
 
