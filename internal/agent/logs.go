@@ -93,6 +93,7 @@ type logCapture struct {
 	queueSize     atomic.Int64
 	dropped       atomic.Uint64
 	disabledDrops atomic.Uint64
+	rejectedDrops atomic.Uint64
 	truncated     atomic.Uint64
 	deliveryErrs  atomic.Uint64
 
@@ -242,10 +243,12 @@ func (l *logCapture) accept(datagram []byte, meta cellLogMetadata, received time
 	message, level := parseSyslog(datagram)
 	truncated := false
 	if len(message) > maxLogMessageBytes {
-		message = message[:maxLogMessageBytes]
-		for !utf8.ValidString(message) {
-			message = message[:len(message)-1]
+		// Cut before a character split by the limit, never further: invalid bytes elsewhere stay.
+		cut := maxLogMessageBytes
+		for i := 1; i < utf8.UTFMax && !utf8.RuneStart(message[cut]); i++ {
+			cut--
 		}
+		message = message[:cut]
 		truncated = true
 		l.truncated.Add(1)
 	}
@@ -362,6 +365,12 @@ func (l *logCapture) uploadLoop() {
 			failed = nil
 			backoff = time.Second
 			continue
+		} else if errors.Is(err, errLogsRejected) {
+			// Retrying a batch VictoriaLogs refuses would hold back every log behind it.
+			l.rejectedDrops.Add(uint64(len(failed)))
+			l.warn("dropping service logs", err)
+			failed = nil
+			continue
 		} else {
 			l.deliveryErrs.Add(1)
 			l.warn("delivering service logs", err)
@@ -413,11 +422,16 @@ func (l *logCapture) upload(base string, batch []queuedLog) error {
 		return err
 	}
 	defer res.Body.Close()
+	if res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusRequestTimeout && res.StatusCode != http.StatusTooManyRequests {
+		return fmt.Errorf("%w: %s", errLogsRejected, res.Status)
+	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return fmt.Errorf("VictoriaLogs returned %s", res.Status)
 	}
 	return nil
 }
+
+var errLogsRejected = errors.New("VictoriaLogs rejected the batch")
 
 func (l *logCapture) warn(message string, err error) {
 	l.warnMu.Lock()

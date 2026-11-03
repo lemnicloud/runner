@@ -138,7 +138,7 @@ Service logging:
 | Series | Type | Source |
 |---|---|---|
 | `angelcloud_log_queue_entries`, `angelcloud_log_queue_bytes` | gauge | Entries and bytes waiting in the in-memory VictoriaLogs queue |
-| `angelcloud_log_entries_dropped_total` | counter | Entries dropped because the queue was full or logging was disabled, labeled by `reason` |
+| `angelcloud_log_entries_dropped_total` | counter | Entries dropped because the queue was full, logging was disabled, or VictoriaLogs rejected the batch, labeled by `reason` (`queue_full`, `disabled`, `rejected`) |
 | `angelcloud_log_entries_truncated_total` | counter | Messages shortened to 16 KiB |
 | `angelcloud_log_delivery_errors_total` | counter | Failed VictoriaLogs upload attempts |
 

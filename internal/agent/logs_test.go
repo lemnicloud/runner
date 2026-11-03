@@ -72,6 +72,21 @@ func TestLogRecordUsesTrustedMetadataAndTruncates(t *testing.T) {
 	}
 }
 
+func TestTruncationCutsOnlyASplitCharacter(t *testing.T) {
+	l := testLogCapture()
+	l.configure("http://logs")
+	// An invalid byte early on, and a three-byte character across the limit.
+	message := "\xffok" + strings.Repeat("x", maxLogMessageBytes-4) + "€tail"
+	l.accept([]byte(message), cellLogMetadata{}, time.Now())
+	var got logRecord
+	if err := json.Unmarshal(l.queue[0].line, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Truncated || !strings.HasPrefix(got.Message, "\ufffdok") || strings.Count(got.Message, "x") != maxLogMessageBytes-4 || strings.Contains(got.Message, "€") {
+		t.Fatalf("truncation cut the wrong place: %d bytes, prefix %q", len(got.Message), got.Message[:6])
+	}
+}
+
 func TestLogQueueDropsOldestAndBatches(t *testing.T) {
 	l := testLogCapture()
 	l.configure("http://logs")
@@ -194,6 +209,40 @@ func TestUploaderRetriesOneFailedBatch(t *testing.T) {
 		case <-deadline:
 			t.Fatal("failed batch was not retried")
 		}
+	}
+}
+
+func TestUploaderDropsRejectedBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bodies := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies <- string(b)
+		if strings.Contains(string(b), "bad") {
+			http.Error(w, "cannot parse", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	l := newLogCapture(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	l.configure(server.URL)
+	l.enqueue([]byte(`{"_msg":"bad"}`))
+	if body := <-bodies; !strings.Contains(body, "bad") {
+		t.Fatalf("first upload = %q", body)
+	}
+	l.enqueue([]byte(`{"_msg":"good"}`))
+	select {
+	case body := <-bodies:
+		if !strings.Contains(body, "good") || strings.Contains(body, "bad") {
+			t.Fatalf("second upload = %q", body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("logs after a rejected batch were not delivered")
+	}
+	if l.rejectedDrops.Load() != 1 || l.deliveryErrs.Load() != 0 {
+		t.Fatalf("rejected drops = %d, delivery errors = %d", l.rejectedDrops.Load(), l.deliveryErrs.Load())
 	}
 }
 

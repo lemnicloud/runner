@@ -162,6 +162,7 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		logQueueBytes.add("", a.logs.queueSize.Load())
 		logDropped.add(labelSet("reason", "queue_full"), int64(a.logs.dropped.Load()))
 		logDropped.add(labelSet("reason", "disabled"), int64(a.logs.disabledDrops.Load()))
+		logDropped.add(labelSet("reason", "rejected"), int64(a.logs.rejectedDrops.Load()))
 		logTruncated.add("", int64(a.logs.truncated.Load()))
 		logDeliveryErrors.add("", int64(a.logs.deliveryErrs.Load()))
 	}
