@@ -128,7 +128,7 @@ Services with cells here, labeled `namespace_id`, `service_id`, `service`:
 |---|---|---|
 | `angelcloud_service_repo_read_bytes_total` | counter | ZFS kstat `nread` of the checkout at `/srv`, shared by the service's cells |
 
-Volumes, labeled `namespace_id`, `volume_id`:
+Volumes, labeled `namespace_id`, `service_id` (the service it's attached to, `(none)` when detached), `volume_id`:
 
 | Series | Type | Source |
 |---|---|---|

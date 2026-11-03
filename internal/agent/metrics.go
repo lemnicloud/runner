@@ -87,9 +87,13 @@ func (a *Agent) saveMetricsTargets(snap *api.WatchResponse) {
 		if v.DesiredState == "deleted" {
 			continue
 		}
+		service := v.ServiceID
+		if service == "" {
+			service = "(none)"
+		}
 		t.volumes = append(t.volumes, metricsVolume{
 			dataset: a.volumeDataset(v.NamespaceID, v.ID),
-			labels:  labelSet("namespace_id", v.NamespaceID, "volume_id", v.ID),
+			labels:  labelSet("namespace_id", v.NamespaceID, "service_id", service, "volume_id", v.ID),
 		})
 	}
 	a.metricsTargets.Store(t)
