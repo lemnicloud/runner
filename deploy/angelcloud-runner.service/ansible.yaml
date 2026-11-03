@@ -292,7 +292,6 @@
           private_address: "{{ acr_private_address }}"
           dns_conf_file: "{{ acr_conf }}/unbound/angel-networks.conf"
           dns_control: "{{ acr_root }}/bin/unbound-control"
-          cell_log_dir: "{{ acr_log_dir }}/cells"
           jail_conf_dir: "{{ acr_root }}/jails"
           metrics_listen: "{{ acr_metrics_listen }}"
       notify: Restart angelcloud_runner
@@ -332,13 +331,6 @@
           run_rc_command "$1"
       notify: Restart angelcloud_runner
 
-    - name: Reset log migration marker
-      ansible.builtin.file:
-        path: "{{ acr_root }}/data/runner.state.log-capture-v1"
-        state: absent
-      changed_when: false
-      when: acr_deployed_bin.changed
-
     # Restart for changed files now, before the start below: otherwise a first run starts the
     # service and then restarts it at the end, cutting off whatever it began in between.
     - name: Apply pending restarts
@@ -349,19 +341,6 @@
         state: started
         name: angelcloud_runner
         enabled: true
-
-    - name: Wait for legacy cells to migrate to socket capture
-      ansible.builtin.wait_for:
-        path: "{{ acr_root }}/data/runner.state.log-capture-v1"
-        state: present
-        timeout: 300
-
-    # This is the exact directory previously managed for service.log and console.log. The
-    # marker above is written only after every running legacy cell is healthy on /var/run/log.
-    - name: Remove legacy per-cell logs
-      ansible.builtin.file:
-        path: "{{ acr_log_dir }}/cells"
-        state: absent
 
     - name: Reload pf when ready
       ansible.builtin.debug:

@@ -188,10 +188,6 @@ func (a *Agent) reconcile(ctx context.Context, snap *api.WatchResponse) {
 	a.applied.Store(snap.Revision)
 	if err := a.state.save(a.cfg.StateFile); err != nil {
 		a.log.Error("saving state", "error", err)
-	} else if a.state.logCaptureMigrated() {
-		if err := os.WriteFile(a.cfg.StateFile+".log-capture-v1", []byte("complete\n"), 0o600); err != nil {
-			a.log.Error("recording log capture migration", "error", err)
-		}
 	}
 }
 

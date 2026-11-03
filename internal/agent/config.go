@@ -19,9 +19,6 @@ type Config struct {
 	// The jail resolver's include file for networks' private DNS, and its control command.
 	DNSConfFile string `json:"dns_conf_file"`
 	DNSControl  string `json:"dns_control"`
-	// CellLogDir is retained for one release only so upgraded runners can delete legacy
-	// per-cell log directories. New cells never create or mount it.
-	CellLogDir string `json:"cell_log_dir"`
 	// Generated jail.conf, fstab and rctl files live here. Cell environment files and the
 	// syslog socket stay on /var/run/angel tmpfs.
 	JailConfDir string `json:"jail_conf_dir"`
@@ -41,7 +38,6 @@ func LoadConfig(path string) (*Config, error) {
 		ZFSPrefix:       "zroot/angelcloud",
 		DNSConfFile:     "/var/unbound/conf.d/angel-networks.conf",
 		DNSControl:      "local-unbound-control",
-		CellLogDir:      "/var/log/angel",
 		JailConfDir:     "/var/db/angel/jails",
 	}
 	if err := json.Unmarshal(b, c); err != nil {

@@ -19,7 +19,6 @@ On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use
 | `zfs_prefix` | `zroot/angelcloud` | |
 | `private_address` | | |
 | `dns_conf_file`, `dns_control` | `/var/unbound/conf.d/angel-networks.conf`, `local-unbound-control` | Networks' private DNS: the file the runner writes, and the command it runs with `reload` |
-| `cell_log_dir` | `/var/log/angel` | Deprecated migration input. Legacy cell directories are deleted after restart; new cells never create or mount this path |
 | `jail_conf_dir` | `/var/db/angel/jails` | Generated `jail.conf`, fstab and rctl files per cell. Set it before the first cell starts: stopping a cell reads its config from here |
 | `metrics_listen` | (off) | Address of the Prometheus exporter, for example `127.0.0.1:9101`. Serves `GET /metrics` (see below) |
 
@@ -82,9 +81,6 @@ reboot
 ```
 
 In `runner.json`, set the backend URL, a unique runner name, and a join token for the pool the host belongs to (operators create pools and join tokens in the backend). On first start the runner registers, stores its credentials in `/var/db/angelcloud/runner.cred`, and gets its cell subnet; the join token isn't used again.
-
-For a manual upgrade from file-based service logs, leave `cell_log_dir` set for this release so the runner can remove each cell's legacy directory. Wait for `<state_file>.log-capture-v1`; the runner writes that marker after every running legacy cell is healthy on socket capture. It restarts running legacy cells one at a time. A restarted cell that never turns healthy holds back only the other running legacy cells, which keep running on file logs. New cells, and cells whose jail died (after a host reboot, for example), still start. Then remove the old managed directory (with the default setting, `rm -rf /var/log/angel`). Service log retention is configured in VictoriaLogs.
-
 ## Who changes the firewall
 
 | | Changes | When |

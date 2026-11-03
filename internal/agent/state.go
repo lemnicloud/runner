@@ -18,12 +18,10 @@ type state struct {
 }
 
 type localCell struct {
-	Index               int       `json:"index"`      // picks the cell's /31 and its epair name
-	Generation          int       `json:"generation"` // bumped on every start of the cell's jail
-	Service             string    `json:"service"`
-	StartedAt           time.Time `json:"started_at"`
-	LogCaptureVersion   int       `json:"log_capture_version,omitempty"`
-	LogMigrationPending bool      `json:"log_migration_pending,omitempty"`
+	Index      int       `json:"index"`      // picks the cell's /31 and its epair name
+	Generation int       `json:"generation"` // bumped on every start of the cell's jail
+	Service    string    `json:"service"`
+	StartedAt  time.Time `json:"started_at"`
 }
 
 func loadState(path string) (*state, error) {
@@ -79,22 +77,4 @@ func (s *state) freeIndex() (int, bool) {
 		}
 	}
 	return 0, false
-}
-
-func (s *state) logMigrationPending() bool {
-	for _, cell := range s.Cells {
-		if cell.LogMigrationPending {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *state) logCaptureMigrated() bool {
-	for _, cell := range s.Cells {
-		if cell.Generation > 0 && cell.LogCaptureVersion < 1 {
-			return false
-		}
-	}
-	return true
 }

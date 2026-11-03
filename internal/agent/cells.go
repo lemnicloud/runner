@@ -20,7 +20,6 @@ import (
 // jail; regular files remain readable by root only, while the directory is searchable by svc.
 // It also contains the runner-owned syslog socket exposed as /var/run/log in the jail.
 func privateDir(id string) string           { return "/var/run/angel/" + id }
-func (a *Agent) logDir(id string) string    { return filepath.Join(a.cfg.CellLogDir, id) }
 func (a *Agent) confPath(id string) string  { return filepath.Join(a.cfg.JailConfDir, id+".conf") }
 func (a *Agent) fstabPath(id string) string { return filepath.Join(a.cfg.JailConfDir, id+".fstab") }
 
@@ -72,9 +71,7 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 		if _, snapshot := a.templateDataset(rv); !zfsExists(snapshot) {
 			continue
 		}
-		// One legacy cell is restarted onto the socket at a time. An unresolved migration
-		// only holds back other running legacy cells: new and dead cells still start.
-		if err := a.ensureCell(snap, cell, rv, !a.state.logMigrationPending()); err != nil {
+		if err := a.ensureCell(snap, cell, rv); err != nil {
 			a.log.Error("cell failed", "service", cell.ServiceName, "cell", cell.ID, "error", err)
 			// The details are for operators, except the few the service's owner can act on.
 			reason := "The cell couldn't be started. If this keeps happening, contact your administrator."
@@ -99,9 +96,6 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 		}
 		if ready {
 			status.ActualState, status.Ready = "running", true
-			if lc.LogMigrationPending {
-				finishLogMigration(lc, a.logDir(cell.ID))
-			}
 		}
 		a.reportCell(ctx, cell.ID, status)
 	}
@@ -135,9 +129,8 @@ func (a *Agent) reportStopped(ctx context.Context, snap *api.WatchResponse, id s
 }
 
 // ensureCell starts a cell's jail if it isn't running. A cell's release and environment
-// never change (new ones mean new cells), so a running cell is left alone, except that a
-// running legacy cell is restarted onto socket log capture when migrate is true.
-func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.RuntimeVersion, migrate bool) error {
+// never change (new ones mean new cells), so a running cell is left alone.
+func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.RuntimeVersion) error {
 	lc := a.state.Cells[cell.ID]
 	if lc == nil {
 		index, ok := a.state.freeIndex()
@@ -159,16 +152,6 @@ func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtim
 		return err
 	}
 	if lc.Generation > 0 && jailRunning(jailName(cell.ID, lc.Generation)) {
-		if !migrate || !needsLogMigration(lc) {
-			return nil
-		}
-		// A legacy jail still writes files. Restart it once onto the socket capture path.
-		if err := a.stopCell(cell.ID); err != nil {
-			return err
-		}
-		beginLogMigration(lc)
-	}
-	if lc.Generation > 0 && jailRunning(jailName(cell.ID, lc.Generation)) {
 		return nil
 	}
 	if lc.Generation > 0 {
@@ -184,18 +167,6 @@ func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtim
 	}
 	a.log.Info("cell started", "service", cell.ServiceName, "cell", cell.ID, "slot", cell.Slot, "commit", short(cell.CommitSHA))
 	return nil
-}
-
-func needsLogMigration(lc *localCell) bool {
-	return lc.LogCaptureVersion == 0 && !lc.LogMigrationPending
-}
-
-func beginLogMigration(lc *localCell) { lc.LogMigrationPending = true }
-
-func finishLogMigration(lc *localCell, legacyDir string) {
-	lc.LogCaptureVersion = 1
-	lc.LogMigrationPending = false
-	_ = os.RemoveAll(legacyDir)
 }
 
 func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.RuntimeVersion, lc *localCell) error {
@@ -357,9 +328,6 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 		return err
 	}
 	lc.StartedAt = time.Now()
-	if !lc.LogMigrationPending {
-		lc.LogCaptureVersion = 1
-	}
 	return nil
 }
 
@@ -488,7 +456,6 @@ func (a *Agent) destroyCell(id string) error {
 	}
 	a.logs.removeSocket(id)
 	_ = os.RemoveAll(privateDir(id))
-	_ = os.RemoveAll(a.logDir(id))
 	_ = os.Remove(a.confPath(id))
 	_ = os.Remove(a.fstabPath(id))
 	_ = os.Remove(filepath.Join(filepath.Dir(a.confPath(id)), id+".rctl"))
