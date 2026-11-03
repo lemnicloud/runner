@@ -281,7 +281,7 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 			ldconfigScript,
 			"unset TERM",
 			". /var/run/env",
-			"exec /usr/sbin/daemon -r -R 2 -S -m 3 -l local0 -s info -T angel-workload -u svc -t cell-" + id +
+			"exec /usr/sbin/daemon -f -r -R 2 -S -m 3 -l local0 -s info -T angel-workload -u svc -t cell-" + id +
 				" -P /var/run/svc.pid -p /var/run/svc.child.pid" +
 				" /bin/sh -c " + shellQuote(command),
 		}, "\n") + "\n",

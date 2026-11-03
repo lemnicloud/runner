@@ -50,10 +50,15 @@ func TestFreeBSDDaemonSyslogReconnect(t *testing.T) {
 	loghostRun(t, "jail", "-c", "name="+name, "path="+root, "host.hostname="+name, "persist")
 	defer exec.Command("jail", "-r", name).Run()
 	command := `i=0; while [ $i -lt 100 ]; do echo stdout-$i; echo stderr-$i >&2; sleep .1; i=$((i+1)); done`
-	// Do not use CombinedOutput here: daemon's detached supervisor retains the capture pipe,
-	// which makes the helper wait for the workload to exit before the socket is exercised.
-	if err := exec.Command("jexec", name, "/usr/sbin/daemon", "-S", "-m", "3", "-l", "local0", "-s", "info", "-T", "angel-workload", "/bin/sh", "-c", command).Run(); err != nil {
-		t.Fatalf("starting daemon workload: %v", err)
+	// jail -c captures startup errors. -f must close daemon's inherited descriptors so that
+	// capture reaches EOF immediately, while -S still forwards the workload's output.
+	started := time.Now()
+	out, err := exec.Command("jexec", name, "/usr/sbin/daemon", "-f", "-S", "-m", "3", "-l", "local0", "-s", "info", "-T", "angel-workload", "/bin/sh", "-c", command).CombinedOutput()
+	if err != nil {
+		t.Fatalf("starting daemon workload: %v\n%s", err, out)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("daemon kept the jail startup pipe open for %s", elapsed)
 	}
 
 	readUntil := func(c *net.UnixConn, want string) {
