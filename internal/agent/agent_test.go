@@ -28,6 +28,39 @@ func TestFreeIndexSkipsUsed(t *testing.T) {
 	}
 }
 
+func TestLogCaptureMigrationCompletesOnce(t *testing.T) {
+	lc := &localCell{Generation: 3}
+	if !needsLogMigration(lc) {
+		t.Fatal("version-zero cell did not request migration")
+	}
+	beginLogMigration(lc)
+	if needsLogMigration(lc) {
+		t.Fatal("pending migration would restart the cell again")
+	}
+	legacy := t.TempDir()
+	if err := os.WriteFile(filepath.Join(legacy, "service.log"), []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	finishLogMigration(lc, legacy)
+	if lc.LogCaptureVersion != 1 || lc.LogMigrationPending {
+		t.Fatalf("migration state = %+v", lc)
+	}
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("legacy directory remains: %v", err)
+	}
+	if needsLogMigration(lc) {
+		t.Fatal("completed migration would run again")
+	}
+	s := &state{Cells: map[string]*localCell{"old": {Generation: 1}, "not-started": {}}}
+	if s.logCaptureMigrated() {
+		t.Fatal("state with a running legacy cell was marked migrated")
+	}
+	s.Cells["old"].LogCaptureVersion = 1
+	if !s.logCaptureMigrated() {
+		t.Fatal("not-started cells should not hold up managed log cleanup")
+	}
+}
+
 func TestShellProgram(t *testing.T) {
 	if shellProgram("/bin/sh") != "/bin/sh" || shellProgram("/usr/local/bin/bash") != "/usr/local/bin/bash" {
 		t.Fatal("a plain path was refused")

@@ -45,6 +45,7 @@ type Agent struct {
 	metricsTargets atomic.Pointer[metricsTargets]
 	// Object set IDs of the datasets /metrics reads IO from, by dataset. Reconcile only.
 	objsetIDs map[string]uint64
+	logs      *logCapture
 }
 
 func New(cfg *Config, log *slog.Logger) *Agent {
@@ -57,6 +58,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		return err
 	}
 	a.state = st
+	a.logs = newLogCapture(ctx, a.log)
 
 	if err := a.serveMetrics(ctx); err != nil {
 		return err
@@ -175,6 +177,7 @@ func (a *Agent) reconcile(ctx context.Context, snap *api.WatchResponse) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.snap = snap
+	a.logs.configure(victoriaLogsURL(snap.Config))
 
 	a.reconcileRuntimes(ctx, snap)
 	a.reconcileReleases(ctx, snap)
@@ -185,6 +188,10 @@ func (a *Agent) reconcile(ctx context.Context, snap *api.WatchResponse) {
 	a.applied.Store(snap.Revision)
 	if err := a.state.save(a.cfg.StateFile); err != nil {
 		a.log.Error("saving state", "error", err)
+	} else if a.state.logCaptureMigrated() {
+		if err := os.WriteFile(a.cfg.StateFile+".log-capture-v1", []byte("complete\n"), 0o600); err != nil {
+			a.log.Error("recording log capture migration", "error", err)
+		}
 	}
 }
 

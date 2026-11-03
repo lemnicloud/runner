@@ -35,7 +35,6 @@
         - { path: "{{ acr_root }}/data", mode: "0700" }
         - { path: "{{ acr_root }}/jails", mode: "0700" }       # generated jail.conf/fstab/rctl per cell
         - { path: "{{ acr_log_dir }}", mode: "0755" }
-        - { path: "{{ acr_log_dir }}/cells", mode: "0700" }    # each cell's service.log
 
     - name: Check binary
       ansible.builtin.stat:
@@ -58,6 +57,7 @@
         dest: "{{ acr_bin }}.deployed"
         content: "{{ acr_bin_stat.stat.checksum }}\n"
         mode: "0644"
+      register: acr_deployed_bin
       notify: Restart angelcloud_runner
 
     # --- Kernel and devices ---
@@ -332,6 +332,13 @@
           run_rc_command "$1"
       notify: Restart angelcloud_runner
 
+    - name: Reset log migration marker
+      ansible.builtin.file:
+        path: "{{ acr_root }}/data/runner.state.log-capture-v1"
+        state: absent
+      changed_when: false
+      when: acr_deployed_bin.changed
+
     # Restart for changed files now, before the start below: otherwise a first run starts the
     # service and then restarts it at the end, cutting off whatever it began in between.
     - name: Apply pending restarts
@@ -342,6 +349,19 @@
         state: started
         name: angelcloud_runner
         enabled: true
+
+    - name: Wait for legacy cells to migrate to socket capture
+      ansible.builtin.wait_for:
+        path: "{{ acr_root }}/data/runner.state.log-capture-v1"
+        state: present
+        timeout: 300
+
+    # This is the exact directory previously managed for service.log and console.log. The
+    # marker above is written only after every running legacy cell is healthy on /var/run/log.
+    - name: Remove legacy per-cell logs
+      ansible.builtin.file:
+        path: "{{ acr_log_dir }}/cells"
+        state: absent
 
     - name: Reload pf when ready
       ansible.builtin.debug:

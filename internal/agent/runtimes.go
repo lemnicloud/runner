@@ -137,7 +137,7 @@ func (a *Agent) buildTemplate(rv api.RuntimeVersion) error {
 	if _, err := run("pw", "-R", root, "useradd", "svc", "-u", "1000", "-d", "/home/svc", "-s", "/usr/sbin/nologin", "-c", "angelcloud service"); err != nil {
 		return err
 	}
-	for _, d := range []string{"srv", "var/log/angel", "var/run", "tmp"} {
+	for _, d := range []string{"srv", "var/run", "tmp"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			return err
 		}

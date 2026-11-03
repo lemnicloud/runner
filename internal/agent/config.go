@@ -19,10 +19,11 @@ type Config struct {
 	// The jail resolver's include file for networks' private DNS, and its control command.
 	DNSConfFile string `json:"dns_conf_file"`
 	DNSControl  string `json:"dns_control"`
-	// Where each cell's log directory (mounted at /var/log/angel in the jail) and its generated
-	// jail.conf, fstab and rctl files live. Cell environment files always stay on the
-	// /var/run/angel tmpfs: they hold secrets and must never reach a disk.
-	CellLogDir  string `json:"cell_log_dir"`
+	// CellLogDir is retained for one release only so upgraded runners can delete legacy
+	// per-cell log directories. New cells never create or mount it.
+	CellLogDir string `json:"cell_log_dir"`
+	// Generated jail.conf, fstab and rctl files live here. Cell environment files and the
+	// syslog socket stay on /var/run/angel tmpfs.
 	JailConfDir string `json:"jail_conf_dir"`
 	// Address for the Prometheus exporter (/metrics), for example 127.0.0.1:9101. Empty
 	// turns it off. Its series carry namespace and service IDs: keep it off public networks.

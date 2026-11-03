@@ -8,7 +8,7 @@ Design docs live in the `docs` repository.
 
 An admin prepares each host once; after that the runner manages everything per cell. The files referenced here are in [`etc/`](etc). Requires FreeBSD 15 with ZFS.
 
-On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use [`deploy/angelcloud-runner.service/`](deploy/angelcloud-runner.service/ansible.yaml) instead of the steps below. Copy the folder there, add the binary to `bin/` and the pool's join token to `join-token` (`0600`), and run its `ansible.yaml`. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, the `unbound` package as the cells' resolver (the host's own DNS is untouched), the ZFS dataset (mounted in the folder), the pf blocks (checked with `pfctl -n` but not loaded: reloading pf also resets tables defined in `pf.conf`, so you pick the moment), and the `angelcloud_runner` service. It also writes `dummynet_load="YES"` to `/boot/loader.conf` and loads dummynet immediately, so per-cell network caps survive a reboot without one now. Logs go to `/data/log/angelcloud/`, cell logs to `/data/log/angelcloud/cells/`.
+On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use [`deploy/angelcloud-runner.service/`](deploy/angelcloud-runner.service/ansible.yaml) instead of the steps below. Copy the folder there, add the binary to `bin/` and the pool's join token to `join-token` (`0600`), and run its `ansible.yaml`. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, the `unbound` package as the cells' resolver (the host's own DNS is untouched), the ZFS dataset (mounted in the folder), the pf blocks (checked with `pfctl -n` but not loaded: reloading pf also resets tables defined in `pf.conf`, so you pick the moment), and the `angelcloud_runner` service. It also writes `dummynet_load="YES"` to `/boot/loader.conf` and loads dummynet immediately, so per-cell network caps survive a reboot without one now. Runner process logs go to `/data/log/angelcloud/`; service logs go directly from in-memory Unix sockets to VictoriaLogs.
 
 ### Settings in `runner.json`
 
@@ -19,7 +19,7 @@ On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use
 | `zfs_prefix` | `zroot/angelcloud` | |
 | `private_address` | | |
 | `dns_conf_file`, `dns_control` | `/var/unbound/conf.d/angel-networks.conf`, `local-unbound-control` | Networks' private DNS: the file the runner writes, and the command it runs with `reload` |
-| `cell_log_dir` | `/var/log/angel` | One directory per cell, mounted at `/var/log/angel` inside it |
+| `cell_log_dir` | `/var/log/angel` | Deprecated migration input. Legacy cell directories are deleted after restart; new cells never create or mount this path |
 | `jail_conf_dir` | `/var/db/angel/jails` | Generated `jail.conf`, fstab and rctl files per cell. Set it before the first cell starts: stopping a cell reads its config from here |
 | `metrics_listen` | (off) | Address of the Prometheus exporter, for example `127.0.0.1:9101`. Serves `GET /metrics` (see below) |
 
@@ -65,7 +65,7 @@ On a VM behind a resolver that breaks DNSSEC (the macOS NAT resolver, for exampl
 ```sh
 zfs create -o compression=zstd -o atime=off -o setuid=off zroot/angelcloud
 echo 'tmpfs	/var/run/angel	tmpfs	rw,mode=0700	0	0' >> /etc/fstab   # cell env files (secrets) never touch ZFS
-install -d -m 0700 /var/run/angel /var/log/angel /var/db/angel/jails
+install -d -m 0700 /var/run/angel /var/db/angel/jails
 ```
 
 The runner creates the datasets under `zroot/angelcloud` (`templates`, `repos`, `jails`, `volumes`) as it needs them. A different prefix goes in `zfs_prefix`.
@@ -82,6 +82,8 @@ reboot
 ```
 
 In `runner.json`, set the backend URL, a unique runner name, and a join token for the pool the host belongs to (operators create pools and join tokens in the backend). On first start the runner registers, stores its credentials in `/var/db/angelcloud/runner.cred`, and gets its cell subnet; the join token isn't used again.
+
+For a manual upgrade from file-based service logs, leave `cell_log_dir` set for this release so the runner can remove each cell's legacy directory. Wait for `<state_file>.log-capture-v1`; the runner writes that marker after every running legacy cell is healthy on socket capture. Then remove the old managed directory (with the default setting, `rm -rf /var/log/angel`). Service log retention is configured in VictoriaLogs.
 
 ## Who changes the firewall
 
@@ -135,6 +137,15 @@ Volumes, labeled `namespace_id`, `service_id` (the service it's attached to, `(n
 | `angelcloud_volume_used_bytes` | gauge | `zfs used` |
 | `angelcloud_volume_quota_bytes` | gauge | `zfs refquota` (the volume's size) |
 
+Service logging:
+
+| Series | Type | Source |
+|---|---|---|
+| `angelcloud_log_queue_entries`, `angelcloud_log_queue_bytes` | gauge | Entries and bytes waiting in the in-memory VictoriaLogs queue |
+| `angelcloud_log_entries_dropped_total` | counter | Entries dropped because the queue was full or logging was disabled, labeled by `reason` |
+| `angelcloud_log_entries_truncated_total` | counter | Messages shortened to 16 KiB |
+| `angelcloud_log_delivery_errors_total` | counter | Failed VictoriaLogs upload attempts |
+
 Disk IO counts bytes through the filesystem, ARC hits included, per dataset (rctl's `readbps` and `writebps` reset every second, so they can't be totaled). Sum a cell's datasets after `rate()`, never before: its root series starts over at each jail start. Network counts are read on the host side of each epair, with the directions swapped to the cell's point of view. rctl, interface and ZFS counters are read with system calls (`rctl_get_racct`, `NET_RT_IFLIST`, `__sysctlbyname`). Each dataset's `objsetid` is looked up once with `zfs get`, and volume space is one `zfs get` per scrape.
 
 ## Checking network caps on a host
@@ -147,3 +158,12 @@ NETTEST_HOST=1 NETTEST_CASES=0:0,20:50,50:50 ./agent.test -test.run '^TestNetCap
 ```
 
 It removes its jail, anchor, pipes and interface after each case. Index 100 must be free on the runner.
+
+## Checking socket logging on a host
+
+`internal/agent/loghost_test.go` (build tag `loghost`) verifies nullfs visibility of `/var/run/log`, combined stdout and stderr through `daemon -S`, listener replacement without restarting the workload, and the absence of `service.log` and `console.log`. Give it a throwaway writable clone of a ready runtime root; the test mounts over that clone's `/var/run` and removes its jail and mount afterward.
+
+```sh
+GOOS=freebsd GOARCH=amd64 go test -c -tags loghost -o agent.test ./internal/agent
+ANGEL_LOGHOST_ROOT=/path/to/throwaway-runtime-root ./agent.test -test.run '^TestFreeBSDDaemonSyslogReconnect$' -test.v
+```

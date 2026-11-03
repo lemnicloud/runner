@@ -1,0 +1,225 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func testLogCapture() *logCapture {
+	return &logCapture{
+		ctx:     context.Background(),
+		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		client:  http.DefaultClient,
+		boot:    "boot",
+		wake:    make(chan struct{}, 1),
+		sockets: map[string]*cellLogSocket{},
+	}
+}
+
+func TestParseSyslog(t *testing.T) {
+	tests := []struct {
+		name, input, message, level string
+	}{
+		{"rfc5424", `<134>1 2026-11-03T10:00:00Z cell angel-workload 12 - - hello world`, "hello world", "info"},
+		{"rfc5424 structured", `<131>1 2026-11-03T10:00:00Z cell app 12 id [meta x="y"] failed`, "failed", "error"},
+		{"rfc3164", `<135>Nov  3 10:00:00 cell angel-workload[12]: debug line`, "debug line", "debug"},
+		{"malformed", `<134>not a syslog header`, `<134>not a syslog header`, "info"},
+		{"plain", "plain output", "plain output", "info"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			message, level := parseSyslog([]byte(tt.input))
+			if message != tt.message || level != tt.level {
+				t.Fatalf("got (%q, %q), want (%q, %q)", message, level, tt.message, tt.level)
+			}
+		})
+	}
+}
+
+func TestLogRecordUsesTrustedMetadataAndTruncates(t *testing.T) {
+	l := testLogCapture()
+	l.configure("http://logs")
+	meta := cellLogMetadata{NamespaceID: "ns", ServiceID: "service", ServiceName: "web", ReleaseID: "release", CellID: "cell", Slot: 2, RunnerID: "runner"}
+	l.accept([]byte(`<134>1 2026-01-01T00:00:00Z fake fake fake fake - - `+strings.Repeat("x", maxLogMessageBytes+10)), meta, time.Unix(10, 20))
+	if len(l.queue) != 1 {
+		t.Fatalf("queue length = %d", len(l.queue))
+	}
+	var got logRecord
+	if err := json.Unmarshal(l.queue[0].line, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.NamespaceID != "ns" || got.ServiceID != "service" || got.CellID != "cell" || got.RunnerID != "runner" {
+		t.Fatalf("untrusted metadata replacement failed: %+v", got)
+	}
+	if !got.Truncated || len(got.Message) != maxLogMessageBytes || l.truncated.Load() != 1 {
+		t.Fatalf("truncation failed: bytes=%d truncated=%v counter=%d", len(got.Message), got.Truncated, l.truncated.Load())
+	}
+	if got.LogID != "runner:boot:1" {
+		t.Fatalf("log id = %q", got.LogID)
+	}
+	l.accept([]byte("second"), meta, time.Now())
+	var second logRecord
+	_ = json.Unmarshal(l.queue[1].line, &second)
+	if second.LogID == got.LogID {
+		t.Fatal("log ids are not unique")
+	}
+}
+
+func TestLogQueueDropsOldestAndBatches(t *testing.T) {
+	l := testLogCapture()
+	l.configure("http://logs")
+	l.enqueue([]byte(`{"n":"oldest"}`))
+	for i := 0; i < maxLogQueueEntries; i++ {
+		l.enqueue([]byte(`{"n":1}`))
+	}
+	if len(l.queue) != maxLogQueueEntries || l.dropped.Load() != 1 {
+		t.Fatalf("queue=%d dropped=%d", len(l.queue), l.dropped.Load())
+	}
+	if strings.Contains(string(l.queue[0].line), "oldest") {
+		t.Fatal("queue did not drop its oldest entry")
+	}
+	batch := l.takeBatch()
+	if len(batch) != maxLogBatchEntries {
+		t.Fatalf("batch entries = %d", len(batch))
+	}
+	if l.queueEntries.Load() != maxLogQueueEntries-maxLogBatchEntries {
+		t.Fatalf("queue metric = %d", l.queueEntries.Load())
+	}
+	l.queue = nil
+	l.queueBytes = 0
+	l.enqueue([]byte(strings.Repeat("a", 300<<10)))
+	l.enqueue([]byte(strings.Repeat("b", 300<<10)))
+	if batch = l.takeBatch(); len(batch) != 1 {
+		t.Fatalf("byte-limited batch entries = %d", len(batch))
+	}
+}
+
+func TestLoggingDisabledDropsImmediately(t *testing.T) {
+	l := testLogCapture()
+	l.enqueue([]byte(`{"message":"one"}`))
+	if len(l.queue) != 0 || l.disabledDrops.Load() != 1 {
+		t.Fatalf("queue=%d disabled drops=%d", len(l.queue), l.disabledDrops.Load())
+	}
+	l.configure("http://logs")
+	l.enqueue([]byte(`{"message":"two"}`))
+	l.configure("")
+	if len(l.queue) != 0 || l.disabledDrops.Load() != 2 {
+		t.Fatalf("disable did not drain queue: queue=%d drops=%d", len(l.queue), l.disabledDrops.Load())
+	}
+}
+
+func TestUploadUsesVictoriaLogsJSONLineParameters(t *testing.T) {
+	var body string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/insert/jsonline" || r.URL.Query().Get("_msg_field") != "_msg" || r.URL.Query().Get("_time_field") != "_time" || r.URL.Query().Get("_stream_fields") != "namespace_id,service_id,stream" {
+			t.Errorf("unexpected request: %s", r.URL.String())
+		}
+		b, _ := io.ReadAll(r.Body)
+		body = string(b)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	l := testLogCapture()
+	if err := l.upload(server.URL, []queuedLog{{line: []byte(`{"_msg":"one"}`)}, {line: []byte(`{"_msg":"two"}`)}}); err != nil {
+		t.Fatal(err)
+	}
+	if body != "{\"_msg\":\"one\"}\n{\"_msg\":\"two\"}\n" {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+func TestUploadCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+	l := testLogCapture()
+	l.ctx = ctx
+	done := make(chan error, 1)
+	go func() { done <- l.upload(server.URL, []queuedLog{{line: []byte(`{}`)}}) }()
+	<-started
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("upload unexpectedly succeeded")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("upload was not canceled")
+	}
+}
+
+func TestUploaderRetriesOneFailedBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	requests := make(chan int, 4)
+	count := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count++
+		requests <- count
+		if count == 1 {
+			http.Error(w, "try again", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	l := newLogCapture(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	l.configure(server.URL)
+	l.enqueue([]byte(`{"_msg":"retry me"}`))
+	deadline := time.After(4 * time.Second)
+	for {
+		select {
+		case n := <-requests:
+			if n == 2 {
+				if l.deliveryErrs.Load() != 1 {
+					t.Fatalf("delivery errors = %d", l.deliveryErrs.Load())
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("failed batch was not retried")
+		}
+	}
+}
+
+func TestDisablingDropsFailedBatchImmediately(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	failed := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		failed <- struct{}{}
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	l := newLogCapture(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	l.configure(server.URL)
+	l.enqueue([]byte(`{"_msg":"discard me"}`))
+	select {
+	case <-failed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("uploader did not take the batch")
+	}
+	l.configure("")
+	deadline := time.Now().Add(time.Second)
+	for l.disabledDrops.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if l.disabledDrops.Load() != 1 {
+		t.Fatal("failed in-flight batch was not discarded when logging was disabled")
+	}
+}

@@ -152,6 +152,19 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	tx := &family{"angelcloud_cell_network_transmit_bytes_total", "counter", "Bytes the cell sent, by interface (platform or private).", nil}
 	used := &family{"angelcloud_volume_used_bytes", "gauge", "Space the volume uses (zfs used).", nil}
 	quota := &family{"angelcloud_volume_quota_bytes", "gauge", "The volume's size (zfs refquota).", nil}
+	logQueueEntries := &family{"angelcloud_log_queue_entries", "gauge", "Service log entries waiting for delivery to VictoriaLogs.", nil}
+	logQueueBytes := &family{"angelcloud_log_queue_bytes", "gauge", "Bytes of service logs waiting for delivery to VictoriaLogs.", nil}
+	logDropped := &family{"angelcloud_log_entries_dropped_total", "counter", "Service log entries discarded by the runner.", nil}
+	logTruncated := &family{"angelcloud_log_entries_truncated_total", "counter", "Service log entries truncated to the maximum message size.", nil}
+	logDeliveryErrors := &family{"angelcloud_log_delivery_errors_total", "counter", "Failed VictoriaLogs delivery attempts.", nil}
+	if a.logs != nil {
+		logQueueEntries.add("", a.logs.queueEntries.Load())
+		logQueueBytes.add("", a.logs.queueSize.Load())
+		logDropped.add(labelSet("reason", "queue_full"), int64(a.logs.dropped.Load()))
+		logDropped.add(labelSet("reason", "disabled"), int64(a.logs.disabledDrops.Load()))
+		logTruncated.add("", int64(a.logs.truncated.Load()))
+		logDeliveryErrors.add("", int64(a.logs.deliveryErrs.Load()))
+	}
 
 	counters, err := interfaceBytes()
 	if err != nil {
@@ -226,7 +239,7 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	for _, f := range []*family{cpu, mem, read, write, repoRead, rx, tx, used, quota} {
+	for _, f := range []*family{cpu, mem, read, write, repoRead, rx, tx, used, quota, logQueueEntries, logQueueBytes, logDropped, logTruncated, logDeliveryErrors} {
 		f.write(w)
 	}
 }
@@ -263,6 +276,10 @@ type family struct {
 }
 
 func (f *family) add(labels string, v int64) {
+	if labels == "" {
+		f.samples = append(f.samples, fmt.Sprintf("%s %d\n", f.name, v))
+		return
+	}
 	f.samples = append(f.samples, fmt.Sprintf("%s{%s} %d\n", f.name, labels, v))
 }
 

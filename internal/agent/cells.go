@@ -17,8 +17,8 @@ import (
 
 // Host paths for one cell. The private dir is on tmpfs (/var/run/angel), so environment
 // variables, which include secrets, never touch ZFS. It is mounted at /var/run inside the
-// jail, readable by root only: the cell's process gets its environment, not the file.
-// Logs and jail configs go where the runner's config says (cell_log_dir, jail_conf_dir).
+// jail; regular files remain readable by root only, while the directory is searchable by svc.
+// It also contains the runner-owned syslog socket exposed as /var/run/log in the jail.
 func privateDir(id string) string           { return "/var/run/angel/" + id }
 func (a *Agent) logDir(id string) string    { return filepath.Join(a.cfg.CellLogDir, id) }
 func (a *Agent) confPath(id string) string  { return filepath.Join(a.cfg.JailConfDir, id+".conf") }
@@ -50,9 +50,12 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 	// Every cell to run gets its address before anything starts, so private DNS can answer
 	// a new cell from its first query, and drops retired cells before they stop.
 	for _, cell := range snap.Cells {
-		if cell.DesiredState == "running" && a.state.Cells[cell.ID] == nil {
-			if index, ok := a.state.freeIndex(); ok {
-				a.state.Cells[cell.ID] = &localCell{Index: index, Service: cell.ServiceID}
+		if cell.DesiredState == "running" {
+			wanted[cell.ID] = true
+			if a.state.Cells[cell.ID] == nil {
+				if index, ok := a.state.freeIndex(); ok {
+					a.state.Cells[cell.ID] = &localCell{Index: index, Service: cell.ServiceID}
+				}
 			}
 		}
 	}
@@ -62,7 +65,6 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 		if cell.DesiredState != "running" {
 			continue
 		}
-		wanted[cell.ID] = true
 		rv, ok := runtimes[cell.RuntimeVersion]
 		if !ok || (cell.CommitSHA == "" && !cell.Application) {
 			continue // the runtime or the checkout isn't ready yet (applications have no checkout)
@@ -79,6 +81,9 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 				reason = ce.msg
 			}
 			a.reportCell(ctx, cell.ID, api.CellStatus{ActualState: "failed", LastExitReason: reason})
+			if lc := a.state.Cells[cell.ID]; lc != nil && lc.Generation > 0 && lc.LogCaptureVersion == 0 {
+				break // do not start another legacy migration while this one is unresolved
+			}
 			continue
 		}
 		lc := a.state.Cells[cell.ID]
@@ -95,8 +100,14 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 		}
 		if ready {
 			status.ActualState, status.Ready = "running", true
+			if lc.LogMigrationPending {
+				finishLogMigration(lc, a.logDir(cell.ID))
+			}
 		}
 		a.reportCell(ctx, cell.ID, status)
+		if lc.LogMigrationPending {
+			break // the next legacy cell waits until this replacement becomes healthy
+		}
 	}
 
 	// Any cell here that isn't wanted any more (stopped, deleted or moved) is removed.
@@ -139,6 +150,27 @@ func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtim
 		lc = &localCell{Index: index, Service: cell.ServiceID}
 		a.state.Cells[cell.ID] = lc
 	}
+	// Searchable by the service user, so libc can reach /var/run/log. The directory remains
+	// root-owned and its environment and scripts remain 0600.
+	if err := os.MkdirAll(privateDir(cell.ID), 0o711); err != nil {
+		return err
+	}
+	if err := os.Chmod(privateDir(cell.ID), 0o711); err != nil {
+		return err
+	}
+	if err := a.logs.ensureSocket(cell, snap.Runner.ID); err != nil {
+		return err
+	}
+	if lc.Generation > 0 && jailRunning(jailName(cell.ID, lc.Generation)) {
+		if !needsLogMigration(lc) {
+			return nil
+		}
+		// A legacy jail still writes files. Restart it once onto the socket capture path.
+		if err := a.stopCell(cell.ID); err != nil {
+			return err
+		}
+		beginLogMigration(lc)
+	}
 	if lc.Generation > 0 && jailRunning(jailName(cell.ID, lc.Generation)) {
 		return nil
 	}
@@ -155,6 +187,18 @@ func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtim
 	}
 	a.log.Info("cell started", "service", cell.ServiceName, "cell", cell.ID, "slot", cell.Slot, "commit", short(cell.CommitSHA))
 	return nil
+}
+
+func needsLogMigration(lc *localCell) bool {
+	return lc.LogCaptureVersion == 0 && !lc.LogMigrationPending
+}
+
+func beginLogMigration(lc *localCell) { lc.LogMigrationPending = true }
+
+func finishLogMigration(lc *localCell, legacyDir string) {
+	lc.LogCaptureVersion = 1
+	lc.LogMigrationPending = false
+	_ = os.RemoveAll(legacyDir)
 }
 
 func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.RuntimeVersion, lc *localCell) error {
@@ -188,10 +232,8 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 	if err != nil {
 		return fmt.Errorf("service repository: %w", err)
 	}
-	for _, d := range []string{a.logDir(id), filepath.Dir(a.confPath(id))} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return err
-		}
+	if err := os.MkdirAll(filepath.Dir(a.confPath(id)), 0o700); err != nil {
+		return err
 	}
 	// Searchable by the service user, so it can read /var/run/ld-elf.so.hints.
 	// The env file in here stays root-only (0600).
@@ -239,8 +281,8 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 			ldconfigScript,
 			"unset TERM",
 			". /var/run/env",
-			"exec /usr/sbin/daemon -r -R 2 -H -u svc -t cell-" + id +
-				" -P /var/run/svc.pid -p /var/run/svc.child.pid -o /var/log/angel/service.log" +
+			"exec /usr/sbin/daemon -r -R 2 -S -m 3 -l local0 -s info -T angel-workload -u svc -t cell-" + id +
+				" -P /var/run/svc.pid -p /var/run/svc.child.pid" +
 				" /bin/sh -c " + shellQuote(command),
 		}, "\n") + "\n",
 		"stop.sh": `pid=$(cat /var/run/svc.pid 2>/dev/null) || exit 0
@@ -264,13 +306,13 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 		return err
 	}
 
-	// /srv first, then the volumes on top of it, then the log and private directories.
+	// /srv first, then the volumes on top of it, then the private tmpfs directory.
 	volumes, err := a.volumeMounts(cell, repo, root)
 	if err != nil {
 		return err
 	}
-	fstab := fmt.Sprintf("%s\t%s/srv\tnullfs\tro\t0\t0\n%s%s\t%s/var/log/angel\tnullfs\trw\t0\t0\n%s\t%s/var/run\tnullfs\trw\t0\t0\n",
-		repo, root, volumes, a.logDir(id), root, privateDir(id), root)
+	fstab := fmt.Sprintf("%s\t%s/srv\tnullfs\tro\t0\t0\n%s%s\t%s/var/run\tnullfs\trw\t0\t0\n",
+		repo, root, volumes, privateDir(id), root)
 	if err := os.WriteFile(a.fstabPath(id), []byte(fstab), 0o600); err != nil {
 		return err
 	}
@@ -297,9 +339,9 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 	exec.stop = "/bin/sh /var/run/stop.sh";
 	stop.timeout = 30;
 	exec.poststop = "/sbin/ifconfig %sa destroy";
-%s	exec.consolelog = "%s/console.log";
+%s
 }
-`, name, root, cell.ServiceName, ep, a.fstabPath(id), rctlPath, ep, networkConf, a.logDir(id))
+`, name, root, cell.ServiceName, ep, a.fstabPath(id), rctlPath, ep, networkConf)
 	if err := os.WriteFile(a.confPath(id), []byte(conf), 0o600); err != nil {
 		return err
 	}
@@ -318,6 +360,9 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 		return err
 	}
 	lc.StartedAt = time.Now()
+	if !lc.LogMigrationPending {
+		lc.LogCaptureVersion = 1
+	}
 	return nil
 }
 
@@ -444,6 +489,7 @@ func (a *Agent) destroyCell(id string) error {
 	if err := a.stopCell(id); err != nil {
 		return err
 	}
+	a.logs.removeSocket(id)
 	_ = os.RemoveAll(privateDir(id))
 	_ = os.RemoveAll(a.logDir(id))
 	_ = os.Remove(a.confPath(id))

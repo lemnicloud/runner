@@ -1,0 +1,538 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	mathrand "math/rand"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"angelcloud/backend/api"
+)
+
+const (
+	maxLogMessageBytes = 16 << 10
+	maxLogQueueBytes   = 16 << 20
+	maxLogQueueEntries = 10_000
+	maxLogBatchBytes   = 512 << 10
+	maxLogBatchEntries = 500
+)
+
+type cellLogMetadata struct {
+	NamespaceID string
+	ServiceID   string
+	ServiceName string
+	ReleaseID   string
+	CellID      string
+	Slot        int
+	RunnerID    string
+}
+
+type logRecord struct {
+	Message     string `json:"_msg"`
+	Time        string `json:"_time"`
+	NamespaceID string `json:"namespace_id"`
+	ServiceID   string `json:"service_id"`
+	ServiceName string `json:"service_name"`
+	ReleaseID   string `json:"release_id"`
+	CellID      string `json:"cell_id"`
+	Slot        int    `json:"slot"`
+	RunnerID    string `json:"runner_id"`
+	Stream      string `json:"stream"`
+	Level       string `json:"level"`
+	LogID       string `json:"log_id"`
+	Truncated   bool   `json:"truncated,omitempty"`
+}
+
+type queuedLog struct {
+	line []byte
+	size int
+}
+
+type cellLogSocket struct {
+	conn *net.UnixConn
+	done chan struct{}
+}
+
+// logCapture owns every per-cell syslog socket and the single bounded VictoriaLogs queue.
+// Socket readers only copy into memory; a slow or unavailable log server cannot block a jail.
+type logCapture struct {
+	ctx    context.Context
+	log    *slog.Logger
+	client *http.Client
+	boot   string
+	seq    atomic.Uint64
+
+	configMu sync.RWMutex
+	baseURL  string
+
+	queueMu     sync.Mutex
+	queue       []queuedLog
+	queueBytes  int
+	wake        chan struct{}
+	reconfigure chan struct{}
+
+	socketsMu sync.Mutex
+	sockets   map[string]*cellLogSocket
+
+	queueEntries  atomic.Int64
+	queueSize     atomic.Int64
+	dropped       atomic.Uint64
+	disabledDrops atomic.Uint64
+	truncated     atomic.Uint64
+	deliveryErrs  atomic.Uint64
+
+	warnMu   sync.Mutex
+	lastWarn time.Time
+}
+
+func newLogCapture(ctx context.Context, log *slog.Logger) *logCapture {
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		binary := strconv.FormatInt(time.Now().UnixNano(), 16)
+		copy(nonce, binary)
+	}
+	l := &logCapture{
+		ctx:         ctx,
+		log:         log,
+		client:      &http.Client{},
+		boot:        hex.EncodeToString(nonce),
+		wake:        make(chan struct{}, 1),
+		reconfigure: make(chan struct{}, 1),
+		sockets:     map[string]*cellLogSocket{},
+	}
+	go l.uploadLoop()
+	go func() {
+		<-ctx.Done()
+		l.closeAll()
+	}()
+	return l
+}
+
+func victoriaLogsURL(config map[string]json.RawMessage) string {
+	var base string
+	_ = json.Unmarshal(config["logs.victorialogs_url"], &base)
+	return strings.TrimRight(strings.TrimSpace(base), "/")
+}
+
+func (l *logCapture) configure(base string) {
+	l.configMu.Lock()
+	changed := l.baseURL != base
+	l.baseURL = base
+	l.configMu.Unlock()
+	if changed && base == "" {
+		l.queueMu.Lock()
+		n := len(l.queue)
+		l.queue = nil
+		l.queueBytes = 0
+		l.queueEntries.Store(0)
+		l.queueSize.Store(0)
+		l.queueMu.Unlock()
+		l.disabledDrops.Add(uint64(n))
+	}
+	if changed {
+		select {
+		case l.reconfigure <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (l *logCapture) configuredURL() string {
+	l.configMu.RLock()
+	defer l.configMu.RUnlock()
+	return l.baseURL
+}
+
+func metadataFor(cell api.Cell, runnerID string) cellLogMetadata {
+	return cellLogMetadata{
+		NamespaceID: cell.NamespaceID,
+		ServiceID:   cell.ServiceID,
+		ServiceName: cell.ServiceName,
+		ReleaseID:   cell.ReleaseID,
+		CellID:      cell.ID,
+		Slot:        cell.Slot,
+		RunnerID:    runnerID,
+	}
+}
+
+func (l *logCapture) ensureSocket(cell api.Cell, runnerID string) error {
+	l.socketsMu.Lock()
+	defer l.socketsMu.Unlock()
+	if _, ok := l.sockets[cell.ID]; ok {
+		return nil
+	}
+	path := filepathLogSocket(cell.ID)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("removing stale log socket: %w", err)
+	}
+	conn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		return fmt.Errorf("binding log socket: %w", err)
+	}
+	if err := os.Chmod(path, 0o666); err != nil {
+		_ = conn.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("setting log socket permissions: %w", err)
+	}
+	s := &cellLogSocket{conn: conn, done: make(chan struct{})}
+	l.sockets[cell.ID] = s
+	go l.readSocket(s, metadataFor(cell, runnerID))
+	return nil
+}
+
+func filepathLogSocket(id string) string { return privateDir(id) + "/log" }
+
+func (l *logCapture) readSocket(s *cellLogSocket, meta cellLogMetadata) {
+	defer close(s.done)
+	buf := make([]byte, 64<<10)
+	for {
+		n, _, err := s.conn.ReadFromUnix(buf)
+		if err != nil {
+			if l.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+				l.warn("reading cell log socket", err)
+			}
+			return
+		}
+		l.accept(buf[:n], meta, time.Now())
+	}
+}
+
+func (l *logCapture) removeSocket(id string) {
+	l.socketsMu.Lock()
+	s := l.sockets[id]
+	delete(l.sockets, id)
+	l.socketsMu.Unlock()
+	if s == nil {
+		_ = os.Remove(filepathLogSocket(id))
+		return
+	}
+	_ = s.conn.Close()
+	<-s.done
+	_ = os.Remove(filepathLogSocket(id))
+}
+
+func (l *logCapture) closeAll() {
+	l.socketsMu.Lock()
+	sockets := l.sockets
+	l.sockets = map[string]*cellLogSocket{}
+	l.socketsMu.Unlock()
+	for id, s := range sockets {
+		_ = s.conn.Close()
+		<-s.done
+		_ = os.Remove(filepathLogSocket(id))
+	}
+}
+
+func (l *logCapture) accept(datagram []byte, meta cellLogMetadata, received time.Time) {
+	message, level := parseSyslog(datagram)
+	truncated := false
+	if len(message) > maxLogMessageBytes {
+		message = message[:maxLogMessageBytes]
+		for !utf8.ValidString(message) {
+			message = message[:len(message)-1]
+		}
+		truncated = true
+		l.truncated.Add(1)
+	}
+	record := logRecord{
+		Message: message, Time: received.UTC().Format(time.RFC3339Nano),
+		NamespaceID: meta.NamespaceID, ServiceID: meta.ServiceID, ServiceName: meta.ServiceName,
+		ReleaseID: meta.ReleaseID, CellID: meta.CellID, Slot: meta.Slot, RunnerID: meta.RunnerID,
+		Stream: "combined", Level: level,
+		LogID:     meta.RunnerID + ":" + l.boot + ":" + strconv.FormatUint(l.seq.Add(1), 10),
+		Truncated: truncated,
+	}
+	line, err := json.Marshal(record)
+	if err == nil {
+		l.enqueue(line)
+	}
+}
+
+func (l *logCapture) enqueue(line []byte) {
+	if l.configuredURL() == "" {
+		l.disabledDrops.Add(1)
+		return
+	}
+	q := queuedLog{line: line, size: len(line) + 1}
+	l.queueMu.Lock()
+	// Configuration can be disabled between the fast check above and this lock. Recheck
+	// before appending so a disabled runner never leaves entries waiting in memory.
+	if l.configuredURL() == "" {
+		l.disabledDrops.Add(1)
+		l.queueMu.Unlock()
+		return
+	}
+	for len(l.queue) > 0 && (len(l.queue) >= maxLogQueueEntries || l.queueBytes+q.size > maxLogQueueBytes) {
+		l.queueBytes -= l.queue[0].size
+		l.queue[0].line = nil
+		l.queue = l.queue[1:]
+		l.dropped.Add(1)
+	}
+	if q.size > maxLogQueueBytes {
+		l.dropped.Add(1)
+		l.queueEntries.Store(int64(len(l.queue)))
+		l.queueSize.Store(int64(l.queueBytes))
+		l.queueMu.Unlock()
+		return
+	}
+	l.queue = append(l.queue, q)
+	l.queueBytes += q.size
+	l.queueEntries.Store(int64(len(l.queue)))
+	l.queueSize.Store(int64(l.queueBytes))
+	fullBatch := len(l.queue) >= maxLogBatchEntries || l.queueBytes >= maxLogBatchBytes
+	l.queueMu.Unlock()
+	if fullBatch {
+		select {
+		case l.wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (l *logCapture) takeBatch() []queuedLog {
+	l.queueMu.Lock()
+	defer l.queueMu.Unlock()
+	if len(l.queue) == 0 {
+		return nil
+	}
+	n, size := 0, 0
+	for n < len(l.queue) && n < maxLogBatchEntries {
+		if n > 0 && size+l.queue[n].size > maxLogBatchBytes {
+			break
+		}
+		size += l.queue[n].size
+		n++
+	}
+	batch := append([]queuedLog(nil), l.queue[:n]...)
+	copy(l.queue, l.queue[n:])
+	for i := len(l.queue) - n; i < len(l.queue); i++ {
+		if i >= 0 {
+			l.queue[i] = queuedLog{}
+		}
+	}
+	l.queue = l.queue[:len(l.queue)-n]
+	l.queueBytes -= size
+	l.queueEntries.Store(int64(len(l.queue)))
+	l.queueSize.Store(int64(l.queueBytes))
+	return batch
+}
+
+func (l *logCapture) uploadLoop() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var failed []queuedLog
+	backoff := time.Second
+	for {
+		if failed == nil {
+			select {
+			case <-l.ctx.Done():
+				return
+			case <-ticker.C:
+			case <-l.wake:
+			case <-l.reconfigure:
+			}
+			failed = l.takeBatch()
+			if len(failed) == 0 {
+				continue
+			}
+		}
+		base := l.configuredURL()
+		if base == "" {
+			l.disabledDrops.Add(uint64(len(failed)))
+			failed = nil
+			backoff = time.Second
+			continue
+		}
+		if err := l.upload(base, failed); err == nil {
+			failed = nil
+			backoff = time.Second
+			continue
+		} else {
+			l.deliveryErrs.Add(1)
+			l.warn("delivering service logs", err)
+		}
+		jitter := time.Duration(mathrand.Int63n(int64(backoff/2) + 1))
+		wait := backoff + jitter
+		if wait > 30*time.Second {
+			wait = 30 * time.Second
+		}
+		if backoff < 30*time.Second {
+			backoff *= 2
+			if backoff > 30*time.Second {
+				backoff = 30 * time.Second
+			}
+		}
+		select {
+		case <-l.ctx.Done():
+			return
+		case <-l.reconfigure:
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (l *logCapture) upload(base string, batch []queuedLog) error {
+	var body bytes.Buffer
+	for _, q := range batch {
+		body.Write(q.line)
+		body.WriteByte('\n')
+	}
+	endpoint, err := url.Parse(base + "/insert/jsonline")
+	if err != nil {
+		return err
+	}
+	query := endpoint.Query()
+	query.Set("_msg_field", "_msg")
+	query.Set("_time_field", "_time")
+	query.Set("_stream_fields", "namespace_id,service_id,stream")
+	endpoint.RawQuery = query.Encode()
+	ctx, cancel := context.WithTimeout(l.ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), &body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/stream+json")
+	res, err := l.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return fmt.Errorf("VictoriaLogs returned %s", res.Status)
+	}
+	return nil
+}
+
+func (l *logCapture) warn(message string, err error) {
+	l.warnMu.Lock()
+	defer l.warnMu.Unlock()
+	if time.Since(l.lastWarn) < time.Minute {
+		return
+	}
+	l.lastWarn = time.Now()
+	l.log.Warn(message, "error", err)
+}
+
+var syslogLevels = [...]string{"emerg", "alert", "crit", "error", "warning", "notice", "info", "debug"}
+
+// parseSyslog accepts the RFC5424 format emitted by modern FreeBSD syslogd and the
+// traditional RFC3164 format. Unknown input is retained verbatim rather than discarded.
+func parseSyslog(datagram []byte) (string, string) {
+	raw := strings.TrimRight(string(datagram), "\x00\r\n")
+	pri, rest, ok := parsePriority(raw)
+	if !ok {
+		return raw, "info"
+	}
+	level := syslogLevels[pri&7]
+	if version, tail, ok := nextSyslogField(rest); ok && version == "1" {
+		for range 5 { // timestamp, hostname, app-name, procid, msgid
+			_, tail, ok = nextSyslogField(tail)
+			if !ok {
+				return raw, level
+			}
+		}
+		if tail == "-" {
+			return "", level
+		}
+		if strings.HasPrefix(tail, "- ") {
+			return tail[2:], level
+		}
+		if strings.HasPrefix(tail, "[") {
+			if message, ok := afterStructuredData(tail); ok {
+				return message, level
+			}
+		}
+		return raw, level
+	}
+	// RFC3164 begins with a fixed-width "Mmm dd hh:mm:ss" timestamp.
+	if len(rest) >= 16 && validRFC3164Timestamp(rest[:15]) && rest[15] == ' ' {
+		_, tail, ok := nextSyslogField(rest[16:]) // hostname
+		if !ok {
+			return raw, level
+		}
+		if colon := strings.Index(tail, ": "); colon >= 0 {
+			return tail[colon+2:], level
+		}
+		return tail, level
+	}
+	return raw, level
+}
+
+func parsePriority(s string) (int, string, bool) {
+	if len(s) < 3 || s[0] != '<' {
+		return 0, s, false
+	}
+	end := strings.IndexByte(s, '>')
+	if end < 2 || end > 4 {
+		return 0, s, false
+	}
+	pri, err := strconv.Atoi(s[1:end])
+	if err != nil || pri < 0 || pri > 191 {
+		return 0, s, false
+	}
+	return pri, s[end+1:], true
+}
+
+func nextSyslogField(s string) (string, string, bool) {
+	i := strings.IndexByte(s, ' ')
+	if i <= 0 {
+		return "", s, false
+	}
+	return s[:i], s[i+1:], true
+}
+
+func afterStructuredData(s string) (string, bool) {
+	depth, escaped := 0, false
+	for i, r := range s {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		switch r {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				if len(s) == i+1 {
+					return "", true
+				}
+				if s[i+1] == '[' {
+					continue
+				}
+				if s[i+1] == ' ' {
+					return s[i+2:], true
+				}
+				return "", false
+			}
+		}
+	}
+	return "", false
+}
+
+func validRFC3164Timestamp(s string) bool {
+	if len(s) != 15 || s[3] != ' ' || s[6] != ' ' || s[9] != ':' || s[12] != ':' {
+		return false
+	}
+	return strings.Contains("JanFebMarAprMayJunJulAugSepOctNovDec", s[:3])
+}
