@@ -24,6 +24,9 @@ type Config struct {
 	// /var/run/angel tmpfs: they hold secrets and must never reach a disk.
 	CellLogDir  string `json:"cell_log_dir"`
 	JailConfDir string `json:"jail_conf_dir"`
+	// Address for the Prometheus exporter (/metrics), for example 127.0.0.1:9101. Empty
+	// turns it off. Its series carry namespace and service IDs: keep it off public networks.
+	MetricsListen string `json:"metrics_listen"`
 }
 
 func LoadConfig(path string) (*Config, error) {

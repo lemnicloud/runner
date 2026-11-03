@@ -21,6 +21,7 @@ On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use
 | `dns_conf_file`, `dns_control` | `/var/unbound/conf.d/angel-networks.conf`, `local-unbound-control` | Networks' private DNS: the file the runner writes, and the command it runs with `reload` |
 | `cell_log_dir` | `/var/log/angel` | One directory per cell, mounted at `/var/log/angel` inside it |
 | `jail_conf_dir` | `/var/db/angel/jails` | Generated `jail.conf`, fstab and rctl files per cell. Set it before the first cell starts: stopping a cell reads its config from here |
+| `metrics_listen` | (off) | Address of the Prometheus exporter, for example `127.0.0.1:9101`. Serves `GET /metrics` (see below) |
 
 Cell environment files always live on the `/var/run/angel` tmpfs: they hold secrets.
 
@@ -105,6 +106,30 @@ pass in on $ext_if proto tcp to port { 80, 443 }   # only on hosts that also run
 ```
 
 plus whatever the host itself needs (SSH, the backend, and across hosts WireGuard on UDP 51820 from peer runners, VXLAN on UDP 4789 only on `wg0`). This variant hasn't been tested on the dev VM yet.
+
+## Metrics
+
+With `metrics_listen` set, the runner serves Prometheus text at `GET /metrics`. A scrape reports the cells and volumes as of the last reconcile and never waits for one.
+
+Cells (running ones, not build jails), labeled `namespace_id`, `service_id`, `service`, `cell_id`, `slot`:
+
+| Series | Type | Source |
+|---|---|---|
+| `angelcloud_cell_cpu_percent` | gauge | rctl `pcpu`, percent of one core (the tier's CPU unit) |
+| `angelcloud_cell_memory_bytes` | gauge | rctl `memoryuse` (what the tier's memory cap counts) |
+| `angelcloud_cell_disk_read_bytes_per_second` | gauge | rctl `readbps` |
+| `angelcloud_cell_disk_write_bytes_per_second` | gauge | rctl `writebps` |
+| `angelcloud_cell_network_receive_bytes_total` | counter | the cell's epair, labeled `iface` `platform` or `private` |
+| `angelcloud_cell_network_transmit_bytes_total` | counter | same |
+
+Volumes, labeled `namespace_id`, `volume_id`:
+
+| Series | Type | Source |
+|---|---|---|
+| `angelcloud_volume_used_bytes` | gauge | `zfs used` |
+| `angelcloud_volume_quota_bytes` | gauge | `zfs refquota` (the volume's size) |
+
+rctl only keeps current disk rates, not byte totals, so disk IO is a gauge. Network counts are read on the host side of each epair, with the directions swapped to the cell's point of view. Use `rate()` on them. rctl and interface counters are read with system calls (`rctl_get_racct`, `NET_RT_IFLIST`), volume space with one `zfs get` per scrape.
 
 ## Checking network caps on a host
 

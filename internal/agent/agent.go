@@ -41,6 +41,8 @@ type Agent struct {
 	reportedVolumes map[string]api.VolumeStatus
 	// Builds running in this process: release → service.
 	building map[string]string
+	// What /metrics reports on, as of the last reconcile.
+	metricsTargets atomic.Pointer[metricsTargets]
 }
 
 func New(cfg *Config, log *slog.Logger) *Agent {
@@ -54,6 +56,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	a.state = st
 
+	if err := a.serveMetrics(ctx); err != nil {
+		return err
+	}
 	if err := a.ensureRegistered(ctx); err != nil {
 		return err
 	}
@@ -173,6 +178,7 @@ func (a *Agent) reconcile(ctx context.Context, snap *api.WatchResponse) {
 	a.reconcileReleases(ctx, snap)
 	a.reconcileVolumes(ctx, snap) // before cells, which mount them
 	a.reconcileCells(ctx, snap)
+	a.saveMetricsTargets(snap)
 
 	a.applied.Store(snap.Revision)
 	if err := a.state.save(a.cfg.StateFile); err != nil {
