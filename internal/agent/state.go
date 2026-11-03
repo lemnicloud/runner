@@ -81,6 +81,15 @@ func (s *state) freeIndex() (int, bool) {
 	return 0, false
 }
 
+func (s *state) logMigrationPending() bool {
+	for _, cell := range s.Cells {
+		if cell.LogMigrationPending {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *state) logCaptureMigrated() bool {
 	for _, cell := range s.Cells {
 		if cell.Generation > 0 && cell.LogCaptureVersion < 1 {

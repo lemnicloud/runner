@@ -72,7 +72,9 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 		if _, snapshot := a.templateDataset(rv); !zfsExists(snapshot) {
 			continue
 		}
-		if err := a.ensureCell(snap, cell, rv); err != nil {
+		// One legacy cell is restarted onto the socket at a time. An unresolved migration
+		// only holds back other running legacy cells: new and dead cells still start.
+		if err := a.ensureCell(snap, cell, rv, !a.state.logMigrationPending()); err != nil {
 			a.log.Error("cell failed", "service", cell.ServiceName, "cell", cell.ID, "error", err)
 			// The details are for operators, except the few the service's owner can act on.
 			reason := "The cell couldn't be started. If this keeps happening, contact your administrator."
@@ -81,9 +83,6 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 				reason = ce.msg
 			}
 			a.reportCell(ctx, cell.ID, api.CellStatus{ActualState: "failed", LastExitReason: reason})
-			if lc := a.state.Cells[cell.ID]; lc != nil && lc.Generation > 0 && lc.LogCaptureVersion == 0 {
-				break // do not start another legacy migration while this one is unresolved
-			}
 			continue
 		}
 		lc := a.state.Cells[cell.ID]
@@ -105,9 +104,6 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 			}
 		}
 		a.reportCell(ctx, cell.ID, status)
-		if lc.LogMigrationPending {
-			break // the next legacy cell waits until this replacement becomes healthy
-		}
 	}
 
 	// Any cell here that isn't wanted any more (stopped, deleted or moved) is removed.
@@ -139,8 +135,9 @@ func (a *Agent) reportStopped(ctx context.Context, snap *api.WatchResponse, id s
 }
 
 // ensureCell starts a cell's jail if it isn't running. A cell's release and environment
-// never change (new ones mean new cells), so a running cell is left alone.
-func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.RuntimeVersion) error {
+// never change (new ones mean new cells), so a running cell is left alone, except that a
+// running legacy cell is restarted onto socket log capture when migrate is true.
+func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.RuntimeVersion, migrate bool) error {
 	lc := a.state.Cells[cell.ID]
 	if lc == nil {
 		index, ok := a.state.freeIndex()
@@ -162,7 +159,7 @@ func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtim
 		return err
 	}
 	if lc.Generation > 0 && jailRunning(jailName(cell.ID, lc.Generation)) {
-		if !needsLogMigration(lc) {
+		if !migrate || !needsLogMigration(lc) {
 			return nil
 		}
 		// A legacy jail still writes files. Restart it once onto the socket capture path.
