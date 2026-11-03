@@ -50,7 +50,11 @@ func TestFreeBSDDaemonSyslogReconnect(t *testing.T) {
 	loghostRun(t, "jail", "-c", "name="+name, "path="+root, "host.hostname="+name, "persist")
 	defer exec.Command("jail", "-r", name).Run()
 	command := `i=0; while [ $i -lt 100 ]; do echo stdout-$i; echo stderr-$i >&2; sleep .1; i=$((i+1)); done`
-	loghostRun(t, "jexec", name, "/usr/sbin/daemon", "-S", "-m", "3", "-l", "local0", "-s", "info", "-T", "angel-workload", "/bin/sh", "-c", command)
+	// Do not use CombinedOutput here: daemon's detached supervisor retains the capture pipe,
+	// which makes the helper wait for the workload to exit before the socket is exercised.
+	if err := exec.Command("jexec", name, "/usr/sbin/daemon", "-S", "-m", "3", "-l", "local0", "-s", "info", "-T", "angel-workload", "/bin/sh", "-c", command).Run(); err != nil {
+		t.Fatalf("starting daemon workload: %v", err)
+	}
 
 	readUntil := func(c *net.UnixConn, want string) {
 		t.Helper()
