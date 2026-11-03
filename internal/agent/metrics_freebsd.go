@@ -4,6 +4,8 @@ package agent
 
 import (
 	"bytes"
+	"encoding/binary"
+	"fmt"
 	"strconv"
 	"strings"
 	"syscall"
@@ -41,6 +43,20 @@ func jailUsage(jail string) (map[string]int64, error) {
 	return usage, nil
 }
 
+// Offsets in an RTM_IFINFO message (if_msghdr, then struct if_data, then the interface's
+// sockaddr_dl). Read by hand: Go's syscall types still have the if_data layout from before
+// FreeBSD 11 (8-bit datalen, 64-bit mtu), so their byte counters read the wrong fields.
+const (
+	ifmAddrs   = 4  // int ifm_addrs
+	ifmData    = 16 // struct if_data ifm_data
+	ifiDatalen = 6  // uint16_t ifi_datalen: sizeof(struct if_data)
+	ifiIbytes  = 64 // uint64_t ifi_ibytes
+	ifiObytes  = 72 // uint64_t ifi_obytes
+	sdlNlen    = 5  // u_char sdl_nlen
+	sdlData    = 8  // char sdl_data[]: the name comes first
+	minIfinfo  = ifmData + ifiObytes + 8
+)
+
 // interfaceBytes is `netstat -ib` without the command: the kernel's interface list
 // (NET_RT_IFLIST), keyed by interface name. Only this host's interfaces are listed, so a
 // cell's epair shows up by its host side.
@@ -49,29 +65,29 @@ func interfaceBytes() (map[string]ifaceBytes, error) {
 	if err != nil {
 		return nil, err
 	}
-	msgs, err := syscall.ParseRoutingMessage(rib)
-	if err != nil {
-		return nil, err
-	}
+	ne := binary.NativeEndian
 	counters := map[string]ifaceBytes{}
-	for _, m := range msgs {
-		im, ok := m.(*syscall.InterfaceMessage)
-		if !ok {
+	for len(rib) >= 4 {
+		n := int(ne.Uint16(rib))
+		if n < 4 || n > len(rib) {
+			return nil, fmt.Errorf("interface list: bad message length %d", n)
+		}
+		m := rib[:n]
+		rib = rib[n:]
+		if m[2] != syscall.RTM_VERSION || m[3] != syscall.RTM_IFINFO || n < minIfinfo || ne.Uint32(m[ifmAddrs:])&syscall.RTA_IFP == 0 {
 			continue
 		}
-		sas, err := syscall.ParseRoutingSockaddr(im)
-		if err != nil || len(sas) <= syscall.RTAX_IFP {
+		datalen := int(ne.Uint16(m[ifmData+ifiDatalen:]))
+		if datalen < ifiObytes+8 || ifmData+datalen+sdlData > n {
 			continue
 		}
-		dl, ok := sas[syscall.RTAX_IFP].(*syscall.SockaddrDatalink)
-		if !ok || int(dl.Nlen) > len(dl.Data) {
-			continue
+		dl := m[ifmData+datalen:]
+		if nlen := int(dl[sdlNlen]); sdlData+nlen <= len(dl) {
+			counters[string(dl[sdlData:sdlData+nlen])] = ifaceBytes{
+				in:  ne.Uint64(m[ifmData+ifiIbytes:]),
+				out: ne.Uint64(m[ifmData+ifiObytes:]),
+			}
 		}
-		name := make([]byte, dl.Nlen)
-		for i := range name {
-			name[i] = byte(dl.Data[i])
-		}
-		counters[string(name)] = ifaceBytes{in: uint64(im.Header.Data.Ibytes), out: uint64(im.Header.Data.Obytes)}
 	}
 	return counters, nil
 }
