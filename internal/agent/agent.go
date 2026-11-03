@@ -43,6 +43,8 @@ type Agent struct {
 	building map[string]string
 	// What /metrics reports on, as of the last reconcile.
 	metricsTargets atomic.Pointer[metricsTargets]
+	// Object set IDs of the datasets /metrics reads IO from, by dataset. Reconcile only.
+	objsetIDs map[string]uint64
 }
 
 func New(cfg *Config, log *slog.Logger) *Agent {

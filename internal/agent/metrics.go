@@ -2,32 +2,44 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"angelcloud/backend/api"
 )
 
 // Metrics: a Prometheus exporter for the cells and volumes on this runner. Jail usage is
-// the kernel's rctl accounting and network bytes are interface counters, both read with
-// system calls (metrics_freebsd.go). Volume space comes from zfs(8).
+// the kernel's rctl accounting, network bytes are interface counters and disk IO is ZFS's
+// per-dataset kstats, all read with system calls (metrics_freebsd.go). Volume space comes
+// from zfs(8).
 
 // metricsTargets is what a scrape reports on, saved at the end of every reconcile so a
 // scrape never waits for one (a reconcile can sit in a git fetch for minutes).
 type metricsTargets struct {
 	cells   []metricsCell
 	volumes []metricsVolume
+	repos   []metricsDataset // one per service with cells here
 }
 
 type metricsCell struct {
-	jail    string
-	index   int  // its epairs: aj<n> and, in a network, ajn<n>
-	private bool // in a network
-	labels  string
+	jail     string
+	index    int  // its epairs: aj<n> and, in a network, ajn<n>
+	private  bool // in a network
+	labels   string
+	datasets []metricsDataset // its jail root and volumes
+}
+
+// metricsDataset is a dataset whose IO is reported, by the object set ID that names its
+// kstats. labels are added to the owner's.
+type metricsDataset struct {
+	objset uint64
+	labels string
 }
 
 type metricsVolume struct {
@@ -40,19 +52,37 @@ type ifaceBytes struct{ in, out uint64 }
 
 func (a *Agent) saveMetricsTargets(snap *api.WatchResponse) {
 	t := &metricsTargets{}
+	ids := map[string]uint64{} // the object set IDs still in use, which replace the cache
+	dataset := func(ds, labels string) []metricsDataset {
+		if id, ok := a.objsetID(ds); ok {
+			ids[ds] = id
+			return []metricsDataset{{objset: id, labels: labels}}
+		}
+		return nil
+	}
+	repos := map[string]bool{}
 	for _, c := range snap.Cells {
 		lc := a.state.Cells[c.ID]
 		if c.DesiredState != "running" || lc == nil || lc.Generation == 0 {
 			continue
 		}
-		t.cells = append(t.cells, metricsCell{
-			jail:    jailName(c.ID, lc.Generation),
-			index:   lc.Index,
-			private: c.Network != nil,
-			labels: labelSet("namespace_id", c.NamespaceID, "service_id", c.ServiceID, "service", c.ServiceName,
-				"cell_id", c.ID, "slot", strconv.Itoa(c.Slot)),
-		})
+		mc := metricsCell{
+			jail:     jailName(c.ID, lc.Generation),
+			index:    lc.Index,
+			private:  c.Network != nil,
+			labels:   labelSet("namespace_id", c.NamespaceID, "service_id", c.ServiceID, "service", c.ServiceName, "cell_id", c.ID, "slot", strconv.Itoa(c.Slot)),
+			datasets: dataset(a.jailDataset(c.ID, lc.Generation), labelSet("dataset", "root")),
+		}
+		for _, v := range c.Volumes {
+			mc.datasets = append(mc.datasets, dataset(a.volumeDataset(v.NamespaceID, v.ID), labelSet("dataset", "volume", "volume_id", v.ID))...)
+		}
+		t.cells = append(t.cells, mc)
+		if !repos[c.ServiceID] {
+			repos[c.ServiceID] = true
+			t.repos = append(t.repos, dataset(a.repoDataset(c.ServiceID), labelSet("namespace_id", c.NamespaceID, "service_id", c.ServiceID, "service", c.ServiceName))...)
+		}
 	}
+	a.objsetIDs = ids
 	for _, v := range snap.Volumes {
 		if v.DesiredState == "deleted" {
 			continue
@@ -63,6 +93,20 @@ func (a *Agent) saveMetricsTargets(snap *api.WatchResponse) {
 		})
 	}
 	a.metricsTargets.Store(t)
+}
+
+// objsetID is a dataset's object set ID, which names its kstats. It never changes for a
+// dataset, so it's looked up once and cached. A dataset not there yet is retried next pass.
+func (a *Agent) objsetID(ds string) (uint64, bool) {
+	if id, ok := a.objsetIDs[ds]; ok {
+		return id, true
+	}
+	out, err := run("zfs", "get", "-Hp", "-o", "value", "objsetid", ds)
+	if err != nil {
+		return 0, false
+	}
+	id, err := strconv.ParseUint(strings.TrimSpace(out), 10, 64)
+	return id, err == nil
 }
 
 // serveMetrics serves /metrics on metrics_listen until ctx ends. Empty turns it off.
@@ -97,8 +141,9 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 	cpu := &family{"angelcloud_cell_cpu_percent", "gauge", "CPU use in percent of one core (rctl pcpu).", nil}
 	mem := &family{"angelcloud_cell_memory_bytes", "gauge", "Resident memory (rctl memoryuse).", nil}
-	read := &family{"angelcloud_cell_disk_read_bytes_per_second", "gauge", "Disk read rate (rctl readbps).", nil}
-	write := &family{"angelcloud_cell_disk_write_bytes_per_second", "gauge", "Disk write rate (rctl writebps).", nil}
+	read := &family{"angelcloud_cell_disk_read_bytes_total", "counter", "Bytes read from the cell's jail root and volumes, by dataset (zfs kstat nread).", nil}
+	write := &family{"angelcloud_cell_disk_write_bytes_total", "counter", "Bytes written to the cell's jail root and volumes, by dataset (zfs kstat nwritten).", nil}
+	repoRead := &family{"angelcloud_service_repo_read_bytes_total", "counter", "Bytes read from the service's checkout, shared by its cells (zfs kstat nread).", nil}
 	rx := &family{"angelcloud_cell_network_receive_bytes_total", "counter", "Bytes the cell received, by interface (platform or private).", nil}
 	tx := &family{"angelcloud_cell_network_transmit_bytes_total", "counter", "Bytes the cell sent, by interface (platform or private).", nil}
 	used := &family{"angelcloud_volume_used_bytes", "gauge", "Space the volume uses (zfs used).", nil}
@@ -108,15 +153,33 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	if err != nil {
 		a.log.Warn("metrics: reading interface counters", "error", err)
 	}
-	var usageErr error
+	pool, _, _ := strings.Cut(a.cfg.ZFSPrefix, "/")
+	var usageErr, ioErr error
+	// datasetIO is a dataset's bytes read and written. A dataset destroyed since the last
+	// reconcile (a restarted jail's old root) is skipped quietly.
+	datasetIO := func(d metricsDataset) (nread, nwritten uint64, ok bool) {
+		base := fmt.Sprintf("kstat.zfs.%s.dataset.objset-0x%x.", pool, d.objset)
+		nread, err := sysctlUint64(base + "nread")
+		if err == nil {
+			nwritten, err = sysctlUint64(base + "nwritten")
+		}
+		if err != nil && !errors.Is(err, syscall.ENOENT) {
+			ioErr = err
+		}
+		return nread, nwritten, err == nil
+	}
 	for _, c := range t.cells {
 		if u, err := jailUsage(c.jail); err != nil {
 			usageErr = err
 		} else {
 			cpu.add(c.labels, u["pcpu"])
 			mem.add(c.labels, u["memoryuse"])
-			read.add(c.labels, u["readbps"])
-			write.add(c.labels, u["writebps"])
+		}
+		for _, d := range c.datasets {
+			if nread, nwritten, ok := datasetIO(d); ok {
+				read.add(c.labels+","+d.labels, int64(nread))
+				write.add(c.labels+","+d.labels, int64(nwritten))
+			}
 		}
 		ifaces := [][2]string{{"platform", epair(c.index) + "a"}}
 		if c.private {
@@ -133,8 +196,16 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			tx.add(labels, int64(n.in))
 		}
 	}
+	for _, d := range t.repos {
+		if r, _, ok := datasetIO(d); ok {
+			repoRead.add(d.labels, int64(r))
+		}
+	}
 	if usageErr != nil {
 		a.log.Warn("metrics: reading jail usage", "error", usageErr)
+	}
+	if ioErr != nil {
+		a.log.Warn("metrics: reading dataset IO", "error", ioErr)
 	}
 
 	if len(t.volumes) > 0 {
@@ -151,7 +222,7 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	for _, f := range []*family{cpu, mem, read, write, rx, tx, used, quota} {
+	for _, f := range []*family{cpu, mem, read, write, repoRead, rx, tx, used, quota} {
 		f.write(w)
 	}
 }

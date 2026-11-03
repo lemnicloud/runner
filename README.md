@@ -117,10 +117,16 @@ Cells (running ones, not build jails), labeled `namespace_id`, `service_id`, `se
 |---|---|---|
 | `angelcloud_cell_cpu_percent` | gauge | rctl `pcpu`, percent of one core (the tier's CPU unit) |
 | `angelcloud_cell_memory_bytes` | gauge | rctl `memoryuse` (what the tier's memory cap counts) |
-| `angelcloud_cell_disk_read_bytes_per_second` | gauge | rctl `readbps` |
-| `angelcloud_cell_disk_write_bytes_per_second` | gauge | rctl `writebps` |
+| `angelcloud_cell_disk_read_bytes_total` | counter | ZFS kstat `nread`, one series per dataset: the jail root (`dataset="root"`) and each volume (`dataset="volume"`, `volume_id`) |
+| `angelcloud_cell_disk_write_bytes_total` | counter | ZFS kstat `nwritten`, same datasets |
 | `angelcloud_cell_network_receive_bytes_total` | counter | the cell's epair, labeled `iface` `platform` or `private` |
 | `angelcloud_cell_network_transmit_bytes_total` | counter | same |
+
+Services with cells here, labeled `namespace_id`, `service_id`, `service`:
+
+| Series | Type | Source |
+|---|---|---|
+| `angelcloud_service_repo_read_bytes_total` | counter | ZFS kstat `nread` of the checkout at `/srv`, shared by the service's cells |
 
 Volumes, labeled `namespace_id`, `volume_id`:
 
@@ -129,7 +135,7 @@ Volumes, labeled `namespace_id`, `volume_id`:
 | `angelcloud_volume_used_bytes` | gauge | `zfs used` |
 | `angelcloud_volume_quota_bytes` | gauge | `zfs refquota` (the volume's size) |
 
-rctl only keeps current disk rates, not byte totals, so disk IO is a gauge. Network counts are read on the host side of each epair, with the directions swapped to the cell's point of view. Use `rate()` on them. rctl and interface counters are read with system calls (`rctl_get_racct`, `NET_RT_IFLIST`), volume space with one `zfs get` per scrape.
+Disk IO counts bytes through the filesystem, ARC hits included, per dataset (rctl's `readbps` and `writebps` reset every second, so they can't be totaled). Sum a cell's datasets after `rate()`, never before: its root series starts over at each jail start. Network counts are read on the host side of each epair, with the directions swapped to the cell's point of view. rctl, interface and ZFS counters are read with system calls (`rctl_get_racct`, `NET_RT_IFLIST`, `__sysctlbyname`). Each dataset's `objsetid` is looked up once with `zfs get`, and volume space is one `zfs get` per scrape.
 
 ## Checking network caps on a host
 

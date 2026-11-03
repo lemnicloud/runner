@@ -13,7 +13,7 @@ import (
 )
 
 // jailUsage is `rctl -u jail:<jail>` without the command: the rctl_get_racct system call.
-// pcpu is in percent of one core, memoryuse in bytes, readbps and writebps in bytes per second.
+// pcpu is in percent of one core, memoryuse in bytes.
 func jailUsage(jail string) (map[string]int64, error) {
 	filter := []byte("jail:" + jail + "\x00")
 	buf := make([]byte, 4096)
@@ -41,6 +41,26 @@ func jailUsage(jail string) (map[string]int64, error) {
 		}
 	}
 	return usage, nil
+}
+
+// sysSysctlbyname is __sysctlbyname(2), FreeBSD 12.2 and later. Go's syscall package doesn't
+// list it, and its Sysctl drops a trailing zero byte, which breaks 64-bit numbers.
+const sysSysctlbyname = 570
+
+// sysctlUint64 reads a 64-bit sysctl, such as a ZFS kstat counter, in one system call.
+func sysctlUint64(name string) (uint64, error) {
+	b := []byte(name)
+	var v uint64
+	n := uintptr(8)
+	_, _, errno := syscall.Syscall6(sysSysctlbyname, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)),
+		uintptr(unsafe.Pointer(&v)), uintptr(unsafe.Pointer(&n)), 0, 0)
+	if errno != 0 {
+		return 0, errno
+	}
+	if n != 8 {
+		return 0, fmt.Errorf("sysctl %s: %d bytes, want 8", name, n)
+	}
+	return v, nil
 }
 
 // Offsets in an RTM_IFINFO message (if_msghdr, then struct if_data, then the interface's
