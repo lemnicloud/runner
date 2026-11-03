@@ -83,7 +83,7 @@ reboot
 
 In `runner.json`, set the backend URL, a unique runner name, and a join token for the pool the host belongs to (operators create pools and join tokens in the backend). On first start the runner registers, stores its credentials in `/var/db/angelcloud/runner.cred`, and gets its cell subnet; the join token isn't used again.
 
-For a manual upgrade from file-based service logs, leave `cell_log_dir` set for this release so the runner can remove each cell's legacy directory. Wait for `<state_file>.log-capture-v1`; the runner writes that marker after every running legacy cell is healthy on socket capture. Then remove the old managed directory (with the default setting, `rm -rf /var/log/angel`). Service log retention is configured in VictoriaLogs.
+For a manual upgrade from file-based service logs, leave `cell_log_dir` set for this release so the runner can remove each cell's legacy directory. Wait for `<state_file>.log-capture-v1`; the runner writes that marker after every running legacy cell is healthy on socket capture. It restarts running legacy cells one at a time. A restarted cell that never turns healthy holds back only the other running legacy cells, which keep running on file logs. New cells, and cells whose jail died (after a host reboot, for example), still start. Then remove the old managed directory (with the default setting, `rm -rf /var/log/angel`). Service log retention is configured in VictoriaLogs.
 
 ## Who changes the firewall
 
@@ -161,7 +161,7 @@ It removes its jail, anchor, pipes and interface after each case. Index 100 must
 
 ## Checking socket logging on a host
 
-`internal/agent/loghost_test.go` (build tag `loghost`) verifies nullfs visibility of `/var/run/log`, combined stdout and stderr through `daemon -S`, listener replacement without restarting the workload, and the absence of `service.log` and `console.log`. Give it a throwaway writable clone of a ready runtime root; the test mounts over that clone's `/var/run` and removes its jail and mount afterward.
+`internal/agent/loghost_test.go` (build tag `loghost`) verifies nullfs visibility of `/var/run/log`, combined stdout and stderr through `daemon -S`, that `daemon -f` lets the jail's startup output reach EOF at once (otherwise `jail -c` never returns to the runner), listener replacement without restarting the workload, and the absence of `service.log` and `console.log`. Give it a throwaway writable clone of a ready runtime root; the test mounts over that clone's `/var/run` and removes its jail and mount afterward.
 
 ```sh
 GOOS=freebsd GOARCH=amd64 go test -c -tags loghost -o agent.test ./internal/agent
