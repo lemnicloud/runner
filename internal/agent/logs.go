@@ -40,6 +40,8 @@ type cellLogMetadata struct {
 	CellID      string
 	Slot        int
 	RunnerID    string
+	// VictoriaLogs AccountID. ProjectID is always 0. 0 means the namespace has none.
+	AccountID int
 }
 
 type logRecord struct {
@@ -59,8 +61,9 @@ type logRecord struct {
 }
 
 type queuedLog struct {
-	line []byte
-	size int
+	line    []byte
+	size    int
+	account int
 }
 
 type cellLogSocket struct {
@@ -168,6 +171,7 @@ func metadataFor(cell api.Cell, runnerID string) cellLogMetadata {
 		CellID:      cell.ID,
 		Slot:        cell.Slot,
 		RunnerID:    runnerID,
+		AccountID:   cell.LogAccountID,
 	}
 }
 
@@ -262,20 +266,22 @@ func (l *logCapture) accept(datagram []byte, meta cellLogMetadata, received time
 	}
 	line, err := json.Marshal(record)
 	if err == nil {
-		l.enqueue(line)
+		l.enqueue(line, meta.AccountID)
 	}
 }
 
-func (l *logCapture) enqueue(line []byte) {
-	if l.configuredURL() == "" {
+func (l *logCapture) enqueue(line []byte, account int) {
+	// Tenant 0 is the pre-tenancy bucket. Writing there would mix this namespace's logs
+	// with every other namespace's old logs.
+	if l.configuredURL() == "" || account < 1 {
 		l.disabledDrops.Add(1)
 		return
 	}
-	q := queuedLog{line: line, size: len(line) + 1}
+	q := queuedLog{line: line, size: len(line) + 1, account: account}
 	l.queueMu.Lock()
 	// Configuration can be disabled between the fast check above and this lock. Recheck
 	// before appending so a disabled runner never leaves entries waiting in memory.
-	if l.configuredURL() == "" {
+	if l.configuredURL() == "" || account < 1 {
 		l.disabledDrops.Add(1)
 		l.queueMu.Unlock()
 		return
@@ -307,14 +313,17 @@ func (l *logCapture) enqueue(line []byte) {
 	}
 }
 
-func (l *logCapture) takeBatch() []queuedLog {
+// takeBatch returns one tenant's lines, the run at the front of the queue. VictoriaLogs
+// takes a single AccountID per request, so a batch never mixes namespaces.
+func (l *logCapture) takeBatch() (int, []queuedLog) {
 	l.queueMu.Lock()
 	defer l.queueMu.Unlock()
 	if len(l.queue) == 0 {
-		return nil
+		return 0, nil
 	}
+	account := l.queue[0].account
 	n, size := 0, 0
-	for n < len(l.queue) && n < maxLogBatchEntries {
+	for n < len(l.queue) && n < maxLogBatchEntries && l.queue[n].account == account {
 		if n > 0 && size+l.queue[n].size > maxLogBatchBytes {
 			break
 		}
@@ -332,13 +341,14 @@ func (l *logCapture) takeBatch() []queuedLog {
 	l.queueBytes -= size
 	l.queueEntries.Store(int64(len(l.queue)))
 	l.queueSize.Store(int64(l.queueBytes))
-	return batch
+	return account, batch
 }
 
 func (l *logCapture) uploadLoop() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var failed []queuedLog
+	var failedAccount int
 	backoff := time.Second
 	for {
 		if failed == nil {
@@ -349,7 +359,7 @@ func (l *logCapture) uploadLoop() {
 			case <-l.wake:
 			case <-l.reconfigure:
 			}
-			failed = l.takeBatch()
+			failedAccount, failed = l.takeBatch()
 			if len(failed) == 0 {
 				continue
 			}
@@ -361,7 +371,7 @@ func (l *logCapture) uploadLoop() {
 			backoff = time.Second
 			continue
 		}
-		if err := l.upload(base, failed); err == nil {
+		if err := l.upload(base, failedAccount, failed); err == nil {
 			failed = nil
 			backoff = time.Second
 			continue
@@ -395,7 +405,7 @@ func (l *logCapture) uploadLoop() {
 	}
 }
 
-func (l *logCapture) upload(base string, batch []queuedLog) error {
+func (l *logCapture) upload(base string, account int, batch []queuedLog) error {
 	var body bytes.Buffer
 	for _, q := range batch {
 		body.Write(q.line)
@@ -408,7 +418,8 @@ func (l *logCapture) upload(base string, batch []queuedLog) error {
 	query := endpoint.Query()
 	query.Set("_msg_field", "_msg")
 	query.Set("_time_field", "_time")
-	query.Set("_stream_fields", "namespace_id,service_id,stream")
+	// namespace_id stays a plain field. The tenant, not the stream, separates namespaces.
+	query.Set("_stream_fields", "service_id,stream")
 	endpoint.RawQuery = query.Encode()
 	ctx, cancel := context.WithTimeout(l.ctx, 10*time.Second)
 	defer cancel()
@@ -417,6 +428,8 @@ func (l *logCapture) upload(base string, batch []queuedLog) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/stream+json")
+	req.Header.Set("AccountID", strconv.Itoa(account))
+	req.Header.Set("ProjectID", "0")
 	res, err := l.client.Do(req)
 	if err != nil {
 		return err

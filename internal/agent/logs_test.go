@@ -46,7 +46,7 @@ func TestParseSyslog(t *testing.T) {
 func TestLogRecordUsesTrustedMetadataAndTruncates(t *testing.T) {
 	l := testLogCapture()
 	l.configure("http://logs")
-	meta := cellLogMetadata{NamespaceID: "ns", ServiceID: "service", ServiceName: "web", ReleaseID: "release", CellID: "cell", Slot: 2, RunnerID: "runner"}
+	meta := cellLogMetadata{NamespaceID: "ns", ServiceID: "service", ServiceName: "web", ReleaseID: "release", CellID: "cell", Slot: 2, RunnerID: "runner", AccountID: 1}
 	l.accept([]byte(`<134>1 2026-01-01T00:00:00Z fake fake fake fake - - `+strings.Repeat("x", maxLogMessageBytes+10)), meta, time.Unix(10, 20))
 	if len(l.queue) != 1 {
 		t.Fatalf("queue length = %d", len(l.queue))
@@ -77,7 +77,7 @@ func TestTruncationCutsOnlyASplitCharacter(t *testing.T) {
 	l.configure("http://logs")
 	// An invalid byte early on, and a three-byte character across the limit.
 	message := "\xffok" + strings.Repeat("x", maxLogMessageBytes-4) + "€tail"
-	l.accept([]byte(message), cellLogMetadata{}, time.Now())
+	l.accept([]byte(message), cellLogMetadata{AccountID: 1}, time.Now())
 	var got logRecord
 	if err := json.Unmarshal(l.queue[0].line, &got); err != nil {
 		t.Fatal(err)
@@ -90,9 +90,9 @@ func TestTruncationCutsOnlyASplitCharacter(t *testing.T) {
 func TestLogQueueDropsOldestAndBatches(t *testing.T) {
 	l := testLogCapture()
 	l.configure("http://logs")
-	l.enqueue([]byte(`{"n":"oldest"}`))
+	l.enqueue([]byte(`{"n":"oldest"}`), 1)
 	for i := 0; i < maxLogQueueEntries; i++ {
-		l.enqueue([]byte(`{"n":1}`))
+		l.enqueue([]byte(`{"n":1}`), 1)
 	}
 	if len(l.queue) != maxLogQueueEntries || l.dropped.Load() != 1 {
 		t.Fatalf("queue=%d dropped=%d", len(l.queue), l.dropped.Load())
@@ -100,7 +100,7 @@ func TestLogQueueDropsOldestAndBatches(t *testing.T) {
 	if strings.Contains(string(l.queue[0].line), "oldest") {
 		t.Fatal("queue did not drop its oldest entry")
 	}
-	batch := l.takeBatch()
+	_, batch := l.takeBatch()
 	if len(batch) != maxLogBatchEntries {
 		t.Fatalf("batch entries = %d", len(batch))
 	}
@@ -109,21 +109,50 @@ func TestLogQueueDropsOldestAndBatches(t *testing.T) {
 	}
 	l.queue = nil
 	l.queueBytes = 0
-	l.enqueue([]byte(strings.Repeat("a", 300<<10)))
-	l.enqueue([]byte(strings.Repeat("b", 300<<10)))
-	if batch = l.takeBatch(); len(batch) != 1 {
+	l.enqueue([]byte(strings.Repeat("a", 300<<10)), 1)
+	l.enqueue([]byte(strings.Repeat("b", 300<<10)), 1)
+	if _, batch = l.takeBatch(); len(batch) != 1 {
 		t.Fatalf("byte-limited batch entries = %d", len(batch))
+	}
+}
+
+func TestTakeBatchKeepsOneTenant(t *testing.T) {
+	l := testLogCapture()
+	l.configure("http://logs")
+	l.enqueue([]byte("a1"), 7)
+	l.enqueue([]byte("b1"), 8)
+	l.enqueue([]byte("a2"), 7)
+	account, batch := l.takeBatch()
+	if account != 7 || len(batch) != 1 || string(batch[0].line) != "a1" {
+		t.Fatalf("first batch = %d %+v", account, batch)
+	}
+	account, batch = l.takeBatch()
+	if account != 8 || len(batch) != 1 || string(batch[0].line) != "b1" {
+		t.Fatalf("second batch = %d %+v", account, batch)
+	}
+	account, batch = l.takeBatch()
+	if account != 7 || len(batch) != 1 || string(batch[0].line) != "a2" {
+		t.Fatalf("third batch = %d %+v", account, batch)
+	}
+}
+
+func TestEnqueueWithoutTenantDrops(t *testing.T) {
+	l := testLogCapture()
+	l.configure("http://logs")
+	l.enqueue([]byte(`{"_msg":"x"}`), 0)
+	if len(l.queue) != 0 || l.disabledDrops.Load() != 1 {
+		t.Fatalf("queue=%d drops=%d", len(l.queue), l.disabledDrops.Load())
 	}
 }
 
 func TestLoggingDisabledDropsImmediately(t *testing.T) {
 	l := testLogCapture()
-	l.enqueue([]byte(`{"message":"one"}`))
+	l.enqueue([]byte(`{"message":"one"}`), 1)
 	if len(l.queue) != 0 || l.disabledDrops.Load() != 1 {
 		t.Fatalf("queue=%d disabled drops=%d", len(l.queue), l.disabledDrops.Load())
 	}
 	l.configure("http://logs")
-	l.enqueue([]byte(`{"message":"two"}`))
+	l.enqueue([]byte(`{"message":"two"}`), 1)
 	l.configure("")
 	if len(l.queue) != 0 || l.disabledDrops.Load() != 2 {
 		t.Fatalf("disable did not drain queue: queue=%d drops=%d", len(l.queue), l.disabledDrops.Load())
@@ -133,8 +162,11 @@ func TestLoggingDisabledDropsImmediately(t *testing.T) {
 func TestUploadUsesVictoriaLogsJSONLineParameters(t *testing.T) {
 	var body string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/insert/jsonline" || r.URL.Query().Get("_msg_field") != "_msg" || r.URL.Query().Get("_time_field") != "_time" || r.URL.Query().Get("_stream_fields") != "namespace_id,service_id,stream" {
+		if r.URL.Path != "/insert/jsonline" || r.URL.Query().Get("_msg_field") != "_msg" || r.URL.Query().Get("_time_field") != "_time" || r.URL.Query().Get("_stream_fields") != "service_id,stream" {
 			t.Errorf("unexpected request: %s", r.URL.String())
+		}
+		if r.Header.Get("AccountID") != "7" || r.Header.Get("ProjectID") != "0" {
+			t.Errorf("tenant headers AccountID=%q ProjectID=%q", r.Header.Get("AccountID"), r.Header.Get("ProjectID"))
 		}
 		b, _ := io.ReadAll(r.Body)
 		body = string(b)
@@ -142,7 +174,7 @@ func TestUploadUsesVictoriaLogsJSONLineParameters(t *testing.T) {
 	}))
 	defer server.Close()
 	l := testLogCapture()
-	if err := l.upload(server.URL, []queuedLog{{line: []byte(`{"_msg":"one"}`)}, {line: []byte(`{"_msg":"two"}`)}}); err != nil {
+	if err := l.upload(server.URL, 7, []queuedLog{{line: []byte(`{"_msg":"one"}`)}, {line: []byte(`{"_msg":"two"}`)}}); err != nil {
 		t.Fatal(err)
 	}
 	if body != "{\"_msg\":\"one\"}\n{\"_msg\":\"two\"}\n" {
@@ -165,7 +197,7 @@ func TestUploadCancellation(t *testing.T) {
 	l := testLogCapture()
 	l.ctx = ctx
 	done := make(chan error, 1)
-	go func() { done <- l.upload(server.URL, []queuedLog{{line: []byte(`{}`)}}) }()
+	go func() { done <- l.upload(server.URL, 1, []queuedLog{{line: []byte(`{}`)}}) }()
 	<-started
 	cancel()
 	select {
@@ -195,7 +227,7 @@ func TestUploaderRetriesOneFailedBatch(t *testing.T) {
 	defer server.Close()
 	l := newLogCapture(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	l.configure(server.URL)
-	l.enqueue([]byte(`{"_msg":"retry me"}`))
+	l.enqueue([]byte(`{"_msg":"retry me"}`), 1)
 	deadline := time.After(4 * time.Second)
 	for {
 		select {
@@ -228,11 +260,11 @@ func TestUploaderDropsRejectedBatch(t *testing.T) {
 	defer server.Close()
 	l := newLogCapture(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	l.configure(server.URL)
-	l.enqueue([]byte(`{"_msg":"bad"}`))
+	l.enqueue([]byte(`{"_msg":"bad"}`), 1)
 	if body := <-bodies; !strings.Contains(body, "bad") {
 		t.Fatalf("first upload = %q", body)
 	}
-	l.enqueue([]byte(`{"_msg":"good"}`))
+	l.enqueue([]byte(`{"_msg":"good"}`), 1)
 	select {
 	case body := <-bodies:
 		if !strings.Contains(body, "good") || strings.Contains(body, "bad") {
@@ -257,7 +289,7 @@ func TestDisablingDropsFailedBatchImmediately(t *testing.T) {
 	defer server.Close()
 	l := newLogCapture(ctx, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	l.configure(server.URL)
-	l.enqueue([]byte(`{"_msg":"discard me"}`))
+	l.enqueue([]byte(`{"_msg":"discard me"}`), 1)
 	select {
 	case <-failed:
 	case <-time.After(2 * time.Second):
