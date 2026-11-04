@@ -66,7 +66,7 @@ func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) 
 		_, snapshot := a.templateDataset(rv)
 		if zfsExists(snapshot) {
 			if rv.Status != "ready" {
-				a.reportRuntime(ctx, rv, "ready", "")
+				a.reportRuntime(ctx, rv, "ready")
 			}
 			continue
 		}
@@ -74,13 +74,13 @@ func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) 
 			continue // built by another runner in the pool; copying it over comes with multi-host
 		}
 		a.log.Info("building runtime version", "runtime", rv.Runtime, "version", rv.Version)
-		a.reportRuntime(ctx, rv, "building", "")
+		a.reportRuntime(ctx, rv, "building")
 		if err := a.buildTemplate(snap.Runner.ID, rv); err != nil {
 			a.log.Error("runtime build failed", "runtime", rv.Runtime, "error", err)
-			a.reportRuntime(ctx, rv, "failed", err.Error())
+			a.reportRuntime(ctx, rv, "failed")
 			continue
 		}
-		a.reportRuntime(ctx, rv, "ready", "")
+		a.reportRuntime(ctx, rv, "ready")
 		a.log.Info("runtime version ready", "runtime", rv.Runtime, "version", rv.Version)
 	}
 }
@@ -215,8 +215,8 @@ func (a *Agent) reportRuntimeDestroyed(ctx context.Context, rv api.RuntimeVersio
 	}
 }
 
-func (a *Agent) reportRuntime(ctx context.Context, rv api.RuntimeVersion, status, buildLog string) {
-	body := map[string]any{"status": status, "build_log": buildLog}
+func (a *Agent) reportRuntime(ctx context.Context, rv api.RuntimeVersion, status string) {
+	body := map[string]any{"status": status}
 	if status == "ready" {
 		ds, _ := a.templateDataset(rv)
 		root, _ := zfsMountpoint(ds)
