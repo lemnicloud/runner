@@ -45,6 +45,8 @@ type Agent struct {
 	metricsTargets atomic.Pointer[metricsTargets]
 	// Object set IDs of the datasets /metrics reads IO from, by dataset. Reconcile only.
 	objsetIDs map[string]uint64
+	// repoUsage is zfs used per namespace, copied into heartbeats. Reconcile writes it.
+	repoUsage map[string]int64
 	logs      *logCapture
 }
 
@@ -122,7 +124,10 @@ func (a *Agent) ensureRegistered(ctx context.Context) error {
 
 func (a *Agent) heartbeatLoop(ctx context.Context) {
 	for {
-		if _, err := a.client.call(ctx, http.MethodPost, "/internal/heartbeat", api.Heartbeat{AppliedRevision: a.applied.Load()}, nil); err != nil && ctx.Err() == nil {
+		a.mu.Lock()
+		usage := a.repoUsage
+		a.mu.Unlock()
+		if _, err := a.client.call(ctx, http.MethodPost, "/internal/heartbeat", api.Heartbeat{AppliedRevision: a.applied.Load(), RepoUsage: usage}, nil); err != nil && ctx.Err() == nil {
 			a.log.Warn("heartbeat failed", "error", err)
 		}
 		if !sleep(ctx, heartbeatEvery) {
@@ -180,9 +185,13 @@ func (a *Agent) reconcile(ctx context.Context, snap *api.WatchResponse) {
 	a.logs.configure(victoriaLogsURL(snap.Config))
 
 	a.reconcileRuntimes(ctx, snap)
+	a.reconcileQuotas(snap)
 	a.reconcileReleases(ctx, snap)
+	a.reconcileDrops(ctx, snap)
 	a.reconcileVolumes(ctx, snap) // before cells, which mount them
 	a.reconcileCells(ctx, snap)
+	a.retireLegacyRepos(snap)
+	a.measureRepoUsage(snap)
 	a.saveMetricsTargets(snap)
 
 	a.applied.Store(snap.Revision)

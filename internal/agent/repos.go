@@ -9,20 +9,61 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"angelcloud/backend/api"
 )
 
-func (a *Agent) repoDataset(serviceID string) string {
+// serviceDataset is repos/<namespace>/<service>: the parent of that service's checkouts.
+// An application's cells mount it directly. It holds no files of its own.
+func (a *Agent) serviceDataset(namespaceID, serviceID string) string {
+	return a.cfg.ZFSPrefix + "/repos/" + namespaceID + "/" + serviceID
+}
+
+// releaseDataset is one release's checkout, mounted read-only at /srv by its cells.
+func (a *Agent) releaseDataset(namespaceID, serviceID, releaseID string) string {
+	return a.serviceDataset(namespaceID, serviceID) + "/" + releaseID
+}
+
+// gitDataset holds a service's git metadata, outside its checkouts: cells and builds see a
+// checkout, never .git. A build runs untrusted code with the checkout writable, and git
+// config or hooks it could plant there would run as root on the next checkout.
+func (a *Agent) gitDataset(namespaceID, serviceID string) string {
+	return a.serviceDataset(namespaceID, serviceID) + "/git"
+}
+
+// legacyRepoDataset is a checkout from before each release had its own dataset.
+func (a *Agent) legacyRepoDataset(serviceID string) string {
 	return a.cfg.ZFSPrefix + "/repos/" + serviceID
 }
 
-// gitDataset holds a service's git metadata, outside its checkout: cells and builds see the
-// checkout, never .git. A build runs untrusted code with the checkout writable, and git
-// config or hooks it could plant there would run as root on the next checkout.
-func (a *Agent) gitDataset(serviceID string) string {
+func (a *Agent) legacyGitDataset(serviceID string) string {
 	return a.cfg.ZFSPrefix + "/gitdirs/" + serviceID
+}
+
+// cellRepoDataset is the dataset a cell mounts at /srv. A release dataset wins. An
+// application mounts the empty service dataset. Anything older falls back to repos/<service>.
+func (a *Agent) cellRepoDataset(cell api.Cell) (string, error) {
+	if cell.Application {
+		ds := a.serviceDataset(cell.NamespaceID, cell.ServiceID)
+		if !zfsExists(ds) {
+			if _, err := run("zfs", "create", "-p", ds); err != nil {
+				return "", err
+			}
+		}
+		return ds, nil
+	}
+	if cell.TreeID != "" {
+		if ds := a.releaseDataset(cell.NamespaceID, cell.ServiceID, cell.TreeID); zfsExists(ds) {
+			return ds, nil
+		}
+	}
+	legacy := a.legacyRepoDataset(cell.ServiceID)
+	if !zfsExists(legacy) {
+		return "", fmt.Errorf("service repository: the checkout isn't on this machine")
+	}
+	return legacy, nil
 }
 
 // reconcileReleases checks out releases assigned to this runner into the service's
@@ -55,15 +96,17 @@ func (a *Agent) reconcileReleases(ctx context.Context, snap *api.WatchResponse) 
 		if err != nil {
 			a.log.Error("checkout failed", "release", rel.ID, "error", redactURLs(err.Error()))
 			a.done[rel.ID] = true
-			a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "failed", Error: checkoutMessage(err)})
+			gone := a.destroyReleaseDataset(rel)
+			a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "failed", Error: checkoutMessage(err), DatasetGone: gone})
 			continue
 		}
 		a.log.Info("checked out", "service", rel.ServiceID, "ref", rel.Ref, "commit", sha)
 		if rel.BuildScript != "" {
-			checkout, err := zfsMountpoint(a.repoDataset(rel.ServiceID))
+			checkout, err := zfsMountpoint(a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID))
 			if err != nil {
 				a.done[rel.ID] = true
-				a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "failed", Error: checkoutMessage(err)})
+				gone := a.destroyReleaseDataset(rel)
+				a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "failed", Error: checkoutMessage(err), DatasetGone: gone})
 				continue
 			}
 			a.startBuild(ctx, snap, rel, sha, checkout)
@@ -86,19 +129,17 @@ func (a *Agent) prepareRelease(rel api.Release) (string, error) {
 // releases use. Top-level directories containing volume mount points are preserved; everything
 // else is replaced, so build output from an earlier release cannot leak into this one.
 func (a *Agent) writeEditorSource(rel api.Release) (string, error) {
-	dataset := a.repoDataset(rel.ServiceID)
-	if !zfsExists(dataset) {
-		if _, err := run("zfs", "create", "-p", dataset); err != nil {
-			return "", err
-		}
+	if _, err := a.createReleaseDataset(rel); err != nil {
+		return "", err
 	}
-	dir, err := zfsMountpoint(dataset)
+	dir, err := zfsMountpoint(a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID))
 	if err != nil {
 		return "", err
 	}
 	if err := resetEditorCheckout(dir, rel.SourceFilename, rel.SourceCode, rel.KeepPaths); err != nil {
 		return "", err
 	}
+	a.promoteRelease(rel)
 	sum := sha256.Sum256([]byte(rel.SourceFilename + "\x00" + rel.SourceCode))
 	return fmt.Sprintf("%x", sum), nil
 }
@@ -129,21 +170,19 @@ func resetEditorCheckout(dir, filename, code string, keepPaths []string) error {
 }
 
 func (a *Agent) checkout(rel api.Release) (string, error) {
-	var dir, gitDir string
-	for _, d := range []struct {
-		ds   string
-		path *string
-	}{{a.repoDataset(rel.ServiceID), &dir}, {a.gitDataset(rel.ServiceID), &gitDir}} {
-		if !zfsExists(d.ds) {
-			if _, err := run("zfs", "create", "-p", d.ds); err != nil {
-				return "", err
-			}
-		}
-		mp, err := zfsMountpoint(d.ds)
-		if err != nil {
-			return "", err
-		}
-		*d.path = mp
+	if err := a.ensureGitDataset(rel.NamespaceID, rel.ServiceID); err != nil {
+		return "", err
+	}
+	if _, err := a.createReleaseDataset(rel); err != nil {
+		return "", err
+	}
+	dir, err := zfsMountpoint(a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID))
+	if err != nil {
+		return "", err
+	}
+	gitDir, err := zfsMountpoint(a.gitDataset(rel.NamespaceID, rel.ServiceID))
+	if err != nil {
+		return "", err
 	}
 	git := func(args ...string) (string, error) {
 		return run("git", append([]string{"--git-dir", gitDir, "--work-tree", dir,
@@ -198,7 +237,196 @@ func (a *Agent) checkout(rel api.Release) (string, error) {
 	if _, err := git(clean...); err != nil {
 		return "", err
 	}
+	a.promoteRelease(rel)
 	return sha, nil
+}
+
+// ensureGitDataset makes the service's git object store, moving one left at the old
+// gitdirs/<service> path the first time.
+func (a *Agent) ensureGitDataset(namespaceID, serviceID string) error {
+	ds := a.gitDataset(namespaceID, serviceID)
+	if zfsExists(ds) {
+		return nil
+	}
+	parent := a.serviceDataset(namespaceID, serviceID)
+	if !zfsExists(parent) {
+		if _, err := run("zfs", "create", "-p", parent); err != nil {
+			return err
+		}
+	}
+	if old := a.legacyGitDataset(serviceID); zfsExists(old) {
+		_, err := run("zfs", "rename", old, ds)
+		return err
+	}
+	_, err := run("zfs", "create", ds)
+	return err
+}
+
+// createReleaseDataset makes the release's checkout. When the previous release's dataset
+// is here, the new one is a clone of it, so unchanged files take no extra space.
+func (a *Agent) createReleaseDataset(rel api.Release) (bool, error) {
+	parent := a.serviceDataset(rel.NamespaceID, rel.ServiceID)
+	if !zfsExists(parent) {
+		if _, err := run("zfs", "create", "-p", parent); err != nil {
+			return false, err
+		}
+	}
+	dest := a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID)
+	if zfsExists(dest) {
+		return false, nil
+	}
+	if rel.CloneFrom != "" && rel.CloneFrom != rel.ID {
+		src := a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.CloneFrom)
+		if zfsExists(src) {
+			snap := src + "@next"
+			if !zfsExists(snap) {
+				if _, err := run("zfs", "snapshot", snap); err != nil {
+					return false, err
+				}
+			}
+			if _, err := run("zfs", "clone", snap, dest); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+	_, err := run("zfs", "create", dest)
+	return false, err
+}
+
+// promoteRelease lets the previous release's dataset be destroyed on its own once this
+// clone no longer depends on it.
+func (a *Agent) promoteRelease(rel api.Release) {
+	ds := a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID)
+	out, err := run("zfs", "get", "-Hp", "-o", "value", "origin", ds)
+	if err != nil {
+		return
+	}
+	if origin := strings.TrimSpace(out); origin == "" || origin == "-" {
+		return
+	}
+	if _, err := run("zfs", "promote", ds); err != nil {
+		a.log.Error("promoting checkout", "release", rel.ID, "error", err)
+	}
+}
+
+// destroyReleaseDataset removes a release's checkout. It reports whether the dataset is gone.
+func (a *Agent) destroyReleaseDataset(rel api.Release) bool {
+	ds := a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID)
+	if !zfsExists(ds) {
+		return true
+	}
+	_, err := run("zfs", "destroy", "-r", ds)
+	if err != nil {
+		a.log.Error("destroying checkout", "release", rel.ID, "error", err)
+	}
+	return err == nil
+}
+
+// reconcileQuotas creates repos/<namespace> and sets its quota from the watch.
+func (a *Agent) reconcileQuotas(snap *api.WatchResponse) {
+	for _, q := range snap.Quotas {
+		ds := a.cfg.ZFSPrefix + "/repos/" + q.NamespaceID
+		if !zfsExists(ds) {
+			if _, err := run("zfs", "create", "-p", ds); err != nil {
+				a.log.Error("preparing repository storage", "namespace", q.NamespaceID, "error", err)
+				continue
+			}
+		}
+		val := "none"
+		if q.Bytes != nil {
+			val = strconv.FormatInt(*q.Bytes, 10)
+		}
+		if _, err := run("zfs", "set", "quota="+val, ds); err != nil {
+			a.log.Error("setting repository quota", "namespace", q.NamespaceID, "error", err)
+		}
+	}
+}
+
+// reconcileDrops destroys the release datasets the backend has marked, and only those.
+func (a *Agent) reconcileDrops(ctx context.Context, snap *api.WatchResponse) {
+	for _, d := range snap.Drops {
+		ds := a.releaseDataset(d.NamespaceID, d.ServiceID, d.ID)
+		if zfsExists(ds) {
+			if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+				a.log.Error("destroying checkout", "release", d.ID, "error", err)
+				continue
+			}
+			a.log.Info("checkout destroyed", "release", d.ID)
+		}
+		a.report(ctx, "/internal/releases/"+d.ID+"/status", api.ReleaseStatus{DatasetGone: true})
+	}
+}
+
+// retireLegacyRepos removes a checkout left at repos/<service> once a cell no longer mounts it
+// and the service has a dataset under its namespace.
+func (a *Agent) retireLegacyRepos(snap *api.WatchResponse) {
+	for _, repo := range snap.Repos {
+		if !zfsExists(a.serviceDataset(repo.NamespaceID, repo.ServiceID)) {
+			continue
+		}
+		legacy := a.legacyRepoDataset(repo.ServiceID)
+		if !zfsExists(legacy) {
+			continue
+		}
+		mp, err := zfsMountpoint(legacy)
+		if err != nil || mp == "" || mp == "none" || a.fstabReferences(mp) {
+			continue
+		}
+		if _, err := run("zfs", "destroy", "-r", legacy); err != nil {
+			a.log.Error("removing the old checkout", "service", repo.ServiceID, "error", err)
+			continue
+		}
+		a.log.Info("removed the old checkout", "service", repo.ServiceID)
+	}
+}
+
+// fstabReferences reports whether a jail fstab still mounts this host path.
+func (a *Agent) fstabReferences(mountpoint string) bool {
+	entries, err := os.ReadDir(a.cfg.JailConfDir)
+	if err != nil {
+		return true // keep the dataset until the directory can be read
+	}
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".fstab") {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(a.cfg.JailConfDir, entry.Name()))
+		if err != nil {
+			return true
+		}
+		if strings.Contains(string(body), mountpoint+"\t") {
+			return true
+		}
+	}
+	return false
+}
+
+// measureRepoUsage records zfs used for each namespace dataset, plus a checkout still at
+// the old path, for the next heartbeat.
+func (a *Agent) measureRepoUsage(snap *api.WatchResponse) {
+	root := a.cfg.ZFSPrefix + "/repos"
+	if !zfsExists(root) {
+		a.repoUsage = map[string]int64{}
+		return
+	}
+	space, err := zfsSpace(root, 1, "used")
+	if err != nil {
+		a.log.Warn("measuring repository usage", "error", err)
+		return
+	}
+	usage := map[string]int64{}
+	for _, q := range snap.Quotas {
+		if used, ok := space[root+"/"+q.NamespaceID]["used"]; ok {
+			usage[q.NamespaceID] = used
+		}
+	}
+	for _, repo := range snap.Repos {
+		if used, ok := space[a.legacyRepoDataset(repo.ServiceID)]["used"]; ok {
+			usage[repo.NamespaceID] += used
+		}
+	}
+	a.repoUsage = usage
 }
 
 type refError struct{ ref string }

@@ -190,13 +190,11 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 	if err != nil {
 		return err
 	}
-	// An application has no checkout: its /srv is an empty dataset, there for its volumes.
-	if repoDS := a.repoDataset(cell.ServiceID); cell.Application && !zfsExists(repoDS) {
-		if _, err := run("zfs", "create", "-p", repoDS); err != nil {
-			return err
-		}
+	repoDS, err := a.cellRepoDataset(cell)
+	if err != nil {
+		return err
 	}
-	repo, err := zfsMountpoint(a.repoDataset(cell.ServiceID))
+	repo, err := zfsMountpoint(repoDS)
 	if err != nil {
 		return fmt.Errorf("service repository: %w", err)
 	}

@@ -34,7 +34,8 @@ func (a *Agent) buildDataset(releaseID string) string {
 func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api.Release, sha, checkout string) {
 	fail := func(msg string) {
 		a.done[rel.ID] = true
-		a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "failed", Error: msg})
+		gone := a.destroyReleaseDataset(rel)
+		a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "failed", Error: msg, DatasetGone: gone})
 	}
 	var rv *api.RuntimeVersion
 	for i := range snap.Runtimes {
@@ -84,7 +85,7 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 		status := api.ReleaseStatus{Status: "ready", CommitSHA: sha}
 		if err != nil {
 			a.log.Error("build failed", "release", rel.ID, "error", err)
-			status = api.ReleaseStatus{Status: "failed", Error: buildMessage(err)}
+			status = api.ReleaseStatus{Status: "failed", Error: buildMessage(err), DatasetGone: a.destroyReleaseDataset(rel)}
 		} else {
 			a.log.Info("built", "service", rel.ServiceID, "release", rel.ID)
 		}

@@ -24,7 +24,12 @@ import (
 type metricsTargets struct {
 	cells   []metricsCell
 	volumes []metricsVolume
-	repos   []metricsDataset // one per service with cells here
+	repos   []metricsRepo // one per namespace whose repository datasets live here
+}
+
+type metricsRepo struct {
+	dataset string
+	labels  string
 }
 
 type metricsCell struct {
@@ -60,7 +65,6 @@ func (a *Agent) saveMetricsTargets(snap *api.WatchResponse) {
 		}
 		return nil
 	}
-	repos := map[string]bool{}
 	for _, c := range snap.Cells {
 		lc := a.state.Cells[c.ID]
 		if c.DesiredState != "running" || lc == nil || lc.Generation == 0 {
@@ -77,10 +81,12 @@ func (a *Agent) saveMetricsTargets(snap *api.WatchResponse) {
 			mc.datasets = append(mc.datasets, dataset(a.volumeDataset(v.NamespaceID, v.ID), labelSet("dataset", "volume", "volume_id", v.ID))...)
 		}
 		t.cells = append(t.cells, mc)
-		if !repos[c.ServiceID] {
-			repos[c.ServiceID] = true
-			t.repos = append(t.repos, dataset(a.repoDataset(c.ServiceID), labelSet("namespace_id", c.NamespaceID, "service_id", c.ServiceID, "service", c.ServiceName))...)
-		}
+	}
+	for _, q := range snap.Quotas {
+		t.repos = append(t.repos, metricsRepo{
+			dataset: a.cfg.ZFSPrefix + "/repos/" + q.NamespaceID,
+			labels:  labelSet("namespace_id", q.NamespaceID),
+		})
 	}
 	a.objsetIDs = ids
 	for _, v := range snap.Volumes {
@@ -147,7 +153,8 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	mem := &family{"angelcloud_cell_memory_bytes", "gauge", "Resident memory (rctl memoryuse).", nil}
 	read := &family{"angelcloud_cell_disk_read_bytes_total", "counter", "Bytes read from the cell's jail root and volumes, by dataset (zfs kstat nread).", nil}
 	write := &family{"angelcloud_cell_disk_write_bytes_total", "counter", "Bytes written to the cell's jail root and volumes, by dataset (zfs kstat nwritten).", nil}
-	repoRead := &family{"angelcloud_service_repo_read_bytes_total", "counter", "Bytes read from the service's checkout, shared by its cells (zfs kstat nread).", nil}
+	repoUsed := &family{"angelcloud_repo_used_bytes", "gauge", "Space the namespace's repository datasets use (zfs used of repos/<namespace>).", nil}
+	repoQuota := &family{"angelcloud_repo_quota_bytes", "gauge", "The namespace's repository cap (zfs quota of repos/<namespace>). Absent when there is no cap.", nil}
 	rx := &family{"angelcloud_cell_network_receive_bytes_total", "counter", "Bytes the cell received, by interface (platform or private).", nil}
 	tx := &family{"angelcloud_cell_network_transmit_bytes_total", "counter", "Bytes the cell sent, by interface (platform or private).", nil}
 	used := &family{"angelcloud_volume_used_bytes", "gauge", "Space the volume uses (zfs used).", nil}
@@ -214,11 +221,6 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			tx.add(labels, int64(n.in))
 		}
 	}
-	for _, d := range t.repos {
-		if r, _, ok := datasetIO(d); ok {
-			repoRead.add(d.labels, int64(r))
-		}
-	}
 	if usageErr != nil {
 		a.log.Warn("metrics: reading jail usage", "error", usageErr)
 	}
@@ -227,7 +229,7 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	if len(t.volumes) > 0 {
-		space, err := zfsSpace(a.cfg.ZFSPrefix + "/volumes")
+		space, err := zfsSpace(a.cfg.ZFSPrefix+"/volumes", 2, "used,refquota")
 		if err != nil {
 			a.log.Warn("metrics: reading volume space", "error", err)
 		}
@@ -238,17 +240,34 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			}
 		}
 	}
+	if len(t.repos) > 0 {
+		space, err := zfsSpace(a.cfg.ZFSPrefix+"/repos", 1, "used,quota")
+		if err != nil {
+			a.log.Warn("metrics: reading repository space", "error", err)
+		}
+		for _, r := range t.repos {
+			s, ok := space[r.dataset]
+			if !ok {
+				continue
+			}
+			repoUsed.add(r.labels, s["used"])
+			// ZFS reports quota=none as 0, the same as a cap of none, so 0 is left out.
+			if q := s["quota"]; q > 0 {
+				repoQuota.add(r.labels, q)
+			}
+		}
+	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	for _, f := range []*family{cpu, mem, read, write, repoRead, rx, tx, used, quota, logQueueEntries, logQueueBytes, logDropped, logTruncated, logDeliveryErrors} {
+	for _, f := range []*family{cpu, mem, read, write, repoUsed, repoQuota, rx, tx, used, quota, logQueueEntries, logQueueBytes, logDropped, logTruncated, logDeliveryErrors} {
 		f.write(w)
 	}
 }
 
-// zfsSpace returns used and refquota, in bytes, of every filesystem up to two levels under
-// root (volumes/<namespace>/<volume>), keyed by dataset name.
-func zfsSpace(root string) (map[string]map[string]int64, error) {
-	out, err := run("zfs", "get", "-Hp", "-r", "-d", "2", "-t", "filesystem", "-o", "name,property,value", "used,refquota", root)
+// zfsSpace returns the named properties, in bytes, of every filesystem up to depth levels
+// under root, keyed by dataset name.
+func zfsSpace(root string, depth int, props string) (map[string]map[string]int64, error) {
+	out, err := run("zfs", "get", "-Hp", "-r", "-d", strconv.Itoa(depth), "-t", "filesystem", "-o", "name,property,value", props, root)
 	if err != nil {
 		return nil, err
 	}

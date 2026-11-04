@@ -124,7 +124,8 @@ Services with cells here, labeled `namespace_id`, `service_id`, `service`:
 
 | Series | Type | Source |
 |---|---|---|
-| `angelcloud_service_repo_read_bytes_total` | counter | ZFS kstat `nread` of the checkout at `/srv`, shared by the service's cells |
+| `angelcloud_repo_used_bytes` | gauge | `zfs used` of `repos/<namespace>`, labeled `namespace_id` |
+| `angelcloud_repo_quota_bytes` | gauge | `zfs quota` of that dataset. Left out when the value is 0 |
 
 Volumes, labeled `namespace_id`, `service_id` (the service it's attached to, `(none)` when detached), `volume_id`:
 
