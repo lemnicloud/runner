@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -49,7 +51,7 @@ func (a *Agent) reconcileReleases(ctx context.Context, snap *api.WatchResponse) 
 			continue // after the current build
 		}
 		a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "checking_out"})
-		sha, err := a.checkout(rel)
+		sha, err := a.prepareRelease(rel)
 		if err != nil {
 			a.log.Error("checkout failed", "release", rel.ID, "error", redactURLs(err.Error()))
 			a.done[rel.ID] = true
@@ -71,6 +73,59 @@ func (a *Agent) reconcileReleases(ctx context.Context, snap *api.WatchResponse) 
 		a.done[rel.ID] = true
 		a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "ready", CommitSHA: sha})
 	}
+}
+
+func (a *Agent) prepareRelease(rel api.Release) (string, error) {
+	if rel.SourceFilename != "" {
+		return a.writeEditorSource(rel)
+	}
+	return a.checkout(rel)
+}
+
+// writeEditorSource materializes a single-file release in the same checkout dataset Git
+// releases use. Top-level directories containing volume mount points are preserved; everything
+// else is replaced, so build output from an earlier release cannot leak into this one.
+func (a *Agent) writeEditorSource(rel api.Release) (string, error) {
+	dataset := a.repoDataset(rel.ServiceID)
+	if !zfsExists(dataset) {
+		if _, err := run("zfs", "create", "-p", dataset); err != nil {
+			return "", err
+		}
+	}
+	dir, err := zfsMountpoint(dataset)
+	if err != nil {
+		return "", err
+	}
+	if err := resetEditorCheckout(dir, rel.SourceFilename, rel.SourceCode, rel.KeepPaths); err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256([]byte(rel.SourceFilename + "\x00" + rel.SourceCode))
+	return fmt.Sprintf("%x", sum), nil
+}
+
+func resetEditorCheckout(dir, filename, code string, keepPaths []string) error {
+	keep := map[string]bool{}
+	for _, path := range keepPaths {
+		if first := strings.Split(filepath.ToSlash(path), "/")[0]; first != "" && first != "." {
+			keep[first] = true
+		}
+	}
+	if keep[filename] {
+		return fmt.Errorf("source file conflicts with a volume mount")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if keep[entry.Name()] {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(filepath.Join(dir, filename), []byte(code), 0o644)
 }
 
 func (a *Agent) checkout(rel api.Release) (string, error) {

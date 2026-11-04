@@ -127,6 +127,32 @@ func TestPrepareMountPoint(t *testing.T) {
 	}
 }
 
+func TestResetEditorCheckout(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "old.js"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "data", "uploads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	kept := filepath.Join(dir, "data", "uploads", "avatar.png")
+	if err := os.WriteFile(kept, []byte("image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := resetEditorCheckout(dir, "server.js", "console.log('hello')\n", []string{"data/uploads"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "old.js")); !os.IsNotExist(err) {
+		t.Fatal("old source was not removed")
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "server.js")); err != nil || string(got) != "console.log('hello')\n" {
+		t.Fatalf("source = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(kept); err != nil || string(got) != "image" {
+		t.Fatalf("volume content = %q, %v", got, err)
+	}
+}
+
 func TestBuildHelpers(t *testing.T) {
 	var got string
 	tl := &lineLog{emit: func(chunk string) { got += chunk }}
