@@ -45,8 +45,8 @@ type Agent struct {
 	metricsTargets atomic.Pointer[metricsTargets]
 	// Object set IDs of the datasets /metrics reads IO from, by dataset. Reconcile only.
 	objsetIDs map[string]uint64
-	// repoUsage is zfs used per namespace, copied into heartbeats. Reconcile writes it.
-	repoUsage map[string]int64
+	// repoUsage is repository disk per namespace, copied into heartbeats. Reconcile writes it.
+	repoUsage map[string]api.RepoDisk
 	logs      *logCapture
 }
 

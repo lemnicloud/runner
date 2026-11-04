@@ -402,29 +402,41 @@ func (a *Agent) fstabReferences(mountpoint string) bool {
 	return false
 }
 
-// measureRepoUsage records zfs used for each namespace dataset, plus a checkout still at
-// the old path, for the next heartbeat.
+// measureRepoUsage records zfs used for each namespace dataset and each service under it,
+// plus a checkout still at the old path, for the next heartbeat.
 func (a *Agent) measureRepoUsage(snap *api.WatchResponse) {
 	root := a.cfg.ZFSPrefix + "/repos"
 	if !zfsExists(root) {
-		a.repoUsage = map[string]int64{}
+		a.repoUsage = map[string]api.RepoDisk{}
 		return
 	}
-	space, err := zfsSpace(root, 1, "used")
+	// Depth 2 is repos/<namespace>/<service>. used on the service includes its git store and releases.
+	space, err := zfsSpace(root, 2, "used")
 	if err != nil {
 		a.log.Warn("measuring repository usage", "error", err)
 		return
 	}
-	usage := map[string]int64{}
+	usage := map[string]api.RepoDisk{}
 	for _, q := range snap.Quotas {
+		disk := usage[q.NamespaceID]
 		if used, ok := space[root+"/"+q.NamespaceID]["used"]; ok {
-			usage[q.NamespaceID] = used
+			disk.Used = used
 		}
+		usage[q.NamespaceID] = disk
 	}
 	for _, repo := range snap.Repos {
-		if used, ok := space[a.legacyRepoDataset(repo.ServiceID)]["used"]; ok {
-			usage[repo.NamespaceID] += used
+		disk := usage[repo.NamespaceID]
+		if disk.Services == nil {
+			disk.Services = map[string]int64{}
 		}
+		if used, ok := space[a.serviceDataset(repo.NamespaceID, repo.ServiceID)]["used"]; ok {
+			disk.Services[repo.ServiceID] = used
+		}
+		if used, ok := space[a.legacyRepoDataset(repo.ServiceID)]["used"]; ok {
+			disk.Used += used
+			disk.Services[repo.ServiceID] += used
+		}
+		usage[repo.NamespaceID] = disk
 	}
 	a.repoUsage = usage
 }
