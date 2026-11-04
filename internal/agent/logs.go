@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -246,15 +247,8 @@ func (l *logCapture) closeAll() {
 
 func (l *logCapture) accept(datagram []byte, meta cellLogMetadata, received time.Time) {
 	message, level := parseSyslog(datagram)
-	truncated := false
-	if len(message) > maxLogMessageBytes {
-		// Cut before a character split by the limit, never further: invalid bytes elsewhere stay.
-		cut := maxLogMessageBytes
-		for i := 1; i < utf8.UTFMax && !utf8.RuneStart(message[cut]); i++ {
-			cut--
-		}
-		message = message[:cut]
-		truncated = true
+	message, truncated := limitLogMessage(message)
+	if truncated {
 		l.truncated.Add(1)
 	}
 	record := logRecord{
@@ -272,9 +266,13 @@ func (l *logCapture) accept(datagram []byte, meta cellLogMetadata, received time
 }
 
 func (l *logCapture) enqueue(line []byte, account int) {
-	// Tenant 0 is the pre-tenancy bucket. Writing there would mix this namespace's logs
-	// with every other namespace's old logs.
-	if l.configuredURL() == "" || account < 1 {
+	// Cell logs never use tenant 0. That account holds edge lines with no service,
+	// and runtime template build logs, which opt in through writeText.
+	l.enqueueLine(line, account, false)
+}
+
+func (l *logCapture) enqueueLine(line []byte, account int, allowZero bool) {
+	if l.configuredURL() == "" || account < 0 || (account < 1 && !allowZero) {
 		l.disabledDrops.Add(1)
 		return
 	}
@@ -282,7 +280,7 @@ func (l *logCapture) enqueue(line []byte, account int) {
 	l.queueMu.Lock()
 	// Configuration can be disabled between the fast check above and this lock. Recheck
 	// before appending so a disabled runner never leaves entries waiting in memory.
-	if l.configuredURL() == "" || account < 1 {
+	if l.configuredURL() == "" || account < 0 || (account < 1 && !allowZero) {
 		l.disabledDrops.Add(1)
 		l.queueMu.Unlock()
 		return
@@ -420,7 +418,7 @@ func (l *logCapture) upload(base string, account int, batch []queuedLog) error {
 	query.Set("_msg_field", "_msg")
 	query.Set("_time_field", "_time")
 	// namespace_id stays a plain field. The tenant, not the stream, separates namespaces.
-	// source is app for cell logs and http for edge access logs.
+	// source is app for cell logs, build for build output, and http for edge access logs.
 	query.Set("_stream_fields", "service_id,stream,source")
 	endpoint.RawQuery = query.Encode()
 	ctx, cancel := context.WithTimeout(l.ctx, 10*time.Second)
@@ -447,6 +445,157 @@ func (l *logCapture) upload(base string, account int, batch []queuedLog) error {
 }
 
 var errLogsRejected = errors.New("VictoriaLogs rejected the batch")
+
+// buildLogMeta is who a build line belongs to. AllowZero is only for runtime
+// template builds, which are operator output and go to VictoriaLogs account 0.
+type buildLogMeta struct {
+	AccountID        int
+	AllowZero        bool
+	NamespaceID      string
+	ServiceID        string
+	ServiceName      string
+	ReleaseID        string
+	RuntimeID        string
+	RuntimeVersionID string
+	RunnerID         string
+}
+
+type buildLogRecord struct {
+	Message          string `json:"_msg"`
+	Time             string `json:"_time"`
+	NamespaceID      string `json:"namespace_id,omitempty"`
+	ServiceID        string `json:"service_id,omitempty"`
+	ServiceName      string `json:"service_name,omitempty"`
+	ReleaseID        string `json:"release_id,omitempty"`
+	RuntimeID        string `json:"runtime_id,omitempty"`
+	RuntimeVersionID string `json:"runtime_version_id,omitempty"`
+	RunnerID         string `json:"runner_id,omitempty"`
+	Stream           string `json:"stream"`
+	Source           string `json:"source"`
+	Level            string `json:"level"`
+	LogID            string `json:"log_id"`
+	Truncated        bool   `json:"truncated,omitempty"`
+}
+
+// writeText queues build output. Lines in one call keep their order even when
+// they share a timestamp, by spacing _time one nanosecond apart.
+func (l *logCapture) writeText(meta buildLogMeta, text string) {
+	if l == nil || text == "" {
+		return
+	}
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	lines := strings.Split(text, "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	now := time.Now()
+	for i, line := range lines {
+		message, truncated := limitLogMessage(line)
+		if truncated {
+			l.truncated.Add(1)
+		}
+		record := buildLogRecord{
+			Message: message, Time: now.Add(time.Duration(i)).UTC().Format(time.RFC3339Nano),
+			NamespaceID: meta.NamespaceID, ServiceID: meta.ServiceID, ServiceName: meta.ServiceName,
+			ReleaseID: meta.ReleaseID, RuntimeID: meta.RuntimeID, RuntimeVersionID: meta.RuntimeVersionID,
+			RunnerID: meta.RunnerID, Stream: "combined", Source: "build", Level: "info",
+			LogID:     meta.RunnerID + ":" + l.boot + ":" + strconv.FormatUint(l.seq.Add(1), 10),
+			Truncated: truncated,
+		}
+		encoded, err := json.Marshal(record)
+		if err != nil {
+			continue
+		}
+		l.enqueueLine(encoded, meta.AccountID, meta.AllowZero)
+	}
+}
+
+// lineLog forwards complete lines of a build's combined stdout and stderr.
+type lineLog struct {
+	mu   sync.Mutex
+	rest []byte
+	emit func(string)
+}
+
+func (w *lineLog) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.rest = append(w.rest, p...)
+	if i := bytes.LastIndexByte(w.rest, '\n'); i >= 0 {
+		chunk := string(w.rest[:i+1])
+		w.rest = append([]byte(nil), w.rest[i+1:]...)
+		w.emit(chunk)
+	}
+	if len(w.rest) > maxLogMessageBytes {
+		w.emit(string(w.rest[:maxLogMessageBytes]))
+		w.rest = nil
+	}
+	return len(p), nil
+}
+
+func (w *lineLog) flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.rest) == 0 {
+		return
+	}
+	w.emit(string(w.rest))
+	w.rest = nil
+}
+
+// runStream runs a host command and queues its output as it is written.
+// The returned error does not include that output.
+func (a *Agent) runStream(meta buildLogMeta, name string, args ...string) error {
+	return a.execLogged(meta, nil, name, args...)
+}
+
+// runCapture is runStream plus a copy of the output for the caller. The copy is
+// not what gets sent: lines are queued while the command is still running.
+func (a *Agent) runCapture(meta buildLogMeta, name string, args ...string) (string, error) {
+	var buf bytes.Buffer
+	err := a.execLogged(meta, &buf, name, args...)
+	return buf.String(), err
+}
+
+func (a *Agent) execLogged(meta buildLogMeta, keep *bytes.Buffer, name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	out := &lineLog{emit: func(chunk string) {
+		if keep != nil {
+			keep.WriteString(chunk)
+		}
+		if a != nil && a.logs != nil {
+			a.logs.writeText(meta, chunk)
+		}
+	}}
+	cmd.Stdout, cmd.Stderr = out, out
+	err := cmd.Run()
+	out.flush()
+	return commandError(name, err)
+}
+
+func commandError(name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return fmt.Errorf("%s failed (exit status %d)", name, exit.ExitCode())
+	}
+	return fmt.Errorf("%s failed: %s", name, err.Error())
+}
+
+func limitLogMessage(message string) (string, bool) {
+	if len(message) <= maxLogMessageBytes {
+		return message, false
+	}
+	// Cut before a character split by the limit, never further: invalid bytes elsewhere stay.
+	cut := maxLogMessageBytes
+	for i := 1; i < utf8.UTFMax && cut > 0 && !utf8.RuneStart(message[cut]); i++ {
+		cut--
+	}
+	return message[:cut], true
+}
 
 func (l *logCapture) warn(message string, err error) {
 	l.warnMu.Lock()

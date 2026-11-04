@@ -128,11 +128,14 @@ func TestPrepareMountPoint(t *testing.T) {
 }
 
 func TestBuildHelpers(t *testing.T) {
-	tl := &tail{max: 8}
+	var got string
+	tl := &lineLog{emit: func(chunk string) { got += chunk }}
 	fmt.Fprint(tl, "hello ")
-	fmt.Fprint(tl, "world!")
-	if tl.String() != "o world!" {
-		t.Errorf("tail = %q", tl.String())
+	fmt.Fprint(tl, "world!\n")
+	fmt.Fprint(tl, "tail")
+	tl.flush()
+	if got != "hello world!\ntail" {
+		t.Errorf("log = %q", got)
 	}
 	env := strings.Join(buildEnv(map[string]string{"HOME": "/tmp", "NODE_ENV": "production"}), " ")
 	if !strings.Contains(env, "HOME=/home/svc") || !strings.Contains(env, "NODE_ENV=production") || strings.Contains(env, "HOME=/tmp") {

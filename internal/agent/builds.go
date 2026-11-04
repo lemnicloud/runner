@@ -17,12 +17,10 @@ import (
 // Builds: a service's build script runs after each checkout, as svc, in a throwaway jail of
 // the release's runtime version. The jail is a writable clone of the runtime template with
 // the checkout mounted read-write at /srv, the cells' network isolation and the service's
-// tier limits. Its output goes to the backend; the jail and its clone are then destroyed.
+// tier limits. Its output goes to the namespace's VictoriaLogs tenant. The jail and its
+// clone are then destroyed.
 
-const (
-	buildTimeout = 30 * time.Minute
-	buildLogMax  = 64 << 10 // the end of a build's output kept for the deployment
-)
+const buildTimeout = 30 * time.Minute
 
 func buildJailName(releaseID string) string { return "b" + releaseID }
 func buildDir(releaseID string) string      { return "/var/run/angel/build-" + releaseID }
@@ -64,7 +62,14 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 
 	subnet := snap.Runner.JailSubnet
 	go func() {
-		log, err := a.build(ctx, rel, *rv, subnet, index, checkout)
+		err := a.build(ctx, rel, *rv, subnet, index, checkout, buildLogMeta{
+			AccountID:   rel.LogAccountID,
+			NamespaceID: rel.NamespaceID,
+			ServiceID:   rel.ServiceID,
+			ServiceName: rel.ServiceName,
+			ReleaseID:   rel.ID,
+			RunnerID:    snap.Runner.ID,
+		})
 		garbage := a.teardownBuild(rel.ID, index)
 
 		a.mu.Lock()
@@ -76,10 +81,10 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 		a.done[rel.ID] = true
 		a.mu.Unlock()
 
-		status := api.ReleaseStatus{Status: "ready", CommitSHA: sha, BuildLog: log}
+		status := api.ReleaseStatus{Status: "ready", CommitSHA: sha}
 		if err != nil {
 			a.log.Error("build failed", "release", rel.ID, "error", err)
-			status = api.ReleaseStatus{Status: "failed", Error: buildMessage(err), BuildLog: log}
+			status = api.ReleaseStatus{Status: "failed", Error: buildMessage(err)}
 		} else {
 			a.log.Info("built", "service", rel.ServiceID, "release", rel.ID)
 		}
@@ -87,8 +92,8 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 	}()
 }
 
-// build runs a release's build script and returns the end of its output.
-func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersion, subnet string, index int, checkout string) (string, error) {
+// build runs a release's build script. Output is shipped as it is written.
+func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersion, subnet string, index int, checkout string, meta buildLogMeta) error {
 	name := buildJailName(rel.ID)
 	_, template := a.templateDataset(rv)
 	ds := a.buildDataset(rel.ID)
@@ -97,22 +102,22 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	}
 	// Writable: tools cache into $HOME and write to /tmp. It's thrown away afterwards.
 	if _, err := run("zfs", "clone", template, ds); err != nil {
-		return "", err
+		return err
 	}
 	root, err := zfsMountpoint(ds)
 	if err != nil {
-		return "", err
+		return err
 	}
 
 	// The build writes into the checkout as svc. No git metadata lives there (see gitDataset).
 	if _, err := run("chown", "-R", fmt.Sprintf("%d:%d", svcUID, svcUID), checkout); err != nil {
-		return "", err
+		return err
 	}
 
 	// The script and the network setup, readable by svc, mounted read-only.
 	dir := buildDir(rel.ID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
+		return err
 	}
 	hostIP, jailIP := addresses(subnet, index)
 	ep := epair(index)
@@ -127,29 +132,29 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	}
 	for f, body := range files {
 		if err := os.WriteFile(filepath.Join(dir, f), []byte(body), 0o644); err != nil {
-			return "", err
+			return err
 		}
 	}
 	if err := os.MkdirAll(filepath.Join(root, "var/angel-build"), 0o755); err != nil {
-		return "", err
+		return err
 	}
 
 	conf := filepath.Join(a.cfg.JailConfDir, name+".conf")
 	fstab := filepath.Join(a.cfg.JailConfDir, name+".fstab")
 	rctl := filepath.Join(a.cfg.JailConfDir, name+".rctl")
 	if err := os.MkdirAll(a.cfg.JailConfDir, 0o700); err != nil {
-		return "", err
+		return err
 	}
 	if err := os.WriteFile(fstab, []byte(fmt.Sprintf("%s\t%s/srv\tnullfs\trw\t0\t0\n%s\t%s/var/angel-build\tnullfs\tro\t0\t0\n",
 		checkout, root, dir, root)), 0o600); err != nil {
-		return "", err
+		return err
 	}
 	var rules strings.Builder
 	for _, r := range rctlRules(rel.BuildResources) {
 		fmt.Fprintf(&rules, "rctl -a jail:%s:%s\n", name, r)
 	}
 	if err := os.WriteFile(rctl, []byte(rules.String()), 0o700); err != nil {
-		return "", err
+		return err
 	}
 	if err := os.WriteFile(conf, []byte(fmt.Sprintf(`%s {
 	path = "%s";
@@ -173,14 +178,14 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	exec.poststop = "/sbin/ifconfig %sa destroy";
 }
 `, name, root, ep, fstab, rctl, ep)), 0o600); err != nil {
-		return "", err
+		return err
 	}
 	up, down := netBandwidth(rel.BuildResources)
 	if err := platformLink(subnet, index, name, 0, up, down); err != nil {
-		return "", err
+		return err
 	}
 	if _, err := run("jail", "-f", conf, "-c", name); err != nil {
-		return "", err
+		return err
 	}
 
 	// The environment goes through the process environment, never the command line: other
@@ -190,13 +195,18 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	cmd := exec.CommandContext(ctx, "jexec", "-U", "svc", name, "/bin/sh", "-c",
 		`cd "$1" && exec /bin/sh -e /var/angel-build/build.sh`, "build", "/srv/"+strings.TrimPrefix(rel.RootDir, "/"))
 	cmd.Env = buildEnv(rel.BuildEnv)
-	out := &tail{max: buildLogMax}
+	out := &lineLog{emit: func(chunk string) {
+		if a.logs != nil {
+			a.logs.writeText(meta, chunk)
+		}
+	}}
 	cmd.Stdout, cmd.Stderr = out, out
 	err = cmd.Run()
+	out.flush()
 	if ctx.Err() == context.DeadlineExceeded {
 		err = errBuildTimeout
 	}
-	return out.String(), err
+	return err
 }
 
 // teardownBuild removes a build's jail, network, limits and files. Its dataset is destroyed
@@ -227,7 +237,7 @@ func (a *Agent) teardownBuild(releaseID string, index int) string {
 
 var errBuildTimeout = errors.New("build timed out")
 
-// buildMessage explains a failed build to the service's owner; the log has the details.
+// buildMessage explains a failed build to the service's owner. The log is in VictoriaLogs.
 func buildMessage(err error) string {
 	var exit *exec.ExitError
 	switch {
@@ -255,19 +265,3 @@ func buildEnv(env map[string]string) []string {
 	sort.Strings(out)
 	return out
 }
-
-// tail keeps the last max bytes written to it.
-type tail struct {
-	max int
-	buf []byte
-}
-
-func (t *tail) Write(p []byte) (int, error) {
-	t.buf = append(t.buf, p...)
-	if over := len(t.buf) - t.max; over > 0 {
-		t.buf = t.buf[over:]
-	}
-	return len(p), nil
-}
-
-func (t *tail) String() string { return string(t.buf) }

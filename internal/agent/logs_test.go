@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -133,6 +135,97 @@ func TestTakeBatchKeepsOneTenant(t *testing.T) {
 	account, batch = l.takeBatch()
 	if account != 7 || len(batch) != 1 || string(batch[0].line) != "a2" {
 		t.Fatalf("third batch = %d %+v", account, batch)
+	}
+}
+
+func TestBuildLogUsesTenantZeroOnlyWhenAsked(t *testing.T) {
+	l := testLogCapture()
+	l.configure("http://logs")
+	l.writeText(buildLogMeta{AllowZero: true, RuntimeID: "rt", RuntimeVersionID: "rv", RunnerID: "runner"}, "pkg install\n")
+	if len(l.queue) != 1 || l.queue[0].account != 0 {
+		t.Fatalf("runtime build log account = %+v", l.queue)
+	}
+	var got buildLogRecord
+	if err := json.Unmarshal(l.queue[0].line, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Source != "build" || got.Message != "pkg install" || got.RuntimeVersionID != "rv" || got.ServiceID != "" {
+		t.Fatalf("record = %+v", got)
+	}
+	l.writeText(buildLogMeta{AccountID: 4, ServiceID: "svc", ReleaseID: "rel", RunnerID: "runner"}, "npm ci")
+	if len(l.queue) != 2 || l.queue[1].account != 4 {
+		t.Fatalf("release build log = %+v", l.queue)
+	}
+	l.enqueue([]byte("x"), 0)
+	if len(l.queue) != 2 || l.disabledDrops.Load() != 1 {
+		t.Fatalf("cell log entered tenant 0: queue=%d drops=%d", len(l.queue), l.disabledDrops.Load())
+	}
+}
+
+func TestRunStreamQueuesBeforeExit(t *testing.T) {
+	l := testLogCapture()
+	l.configure("http://logs")
+	a := &Agent{logs: l}
+	meta := buildLogMeta{AllowZero: true, RuntimeID: "rt", RuntimeVersionID: "rv", RunnerID: "runner"}
+	done := filepath.Join(t.TempDir(), "done")
+	errc := make(chan error, 1)
+	go func() {
+		errc <- a.runStream(meta, "/bin/sh", "-c", `echo ready; while [ ! -f "$1" ]; do sleep 0.05; done`, "sh", done)
+	}()
+	t.Cleanup(func() {
+		_ = os.WriteFile(done, []byte("x"), 0o644)
+		select {
+		case <-errc:
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	var rec buildLogRecord
+	for time.Now().Before(deadline) {
+		l.queueMu.Lock()
+		for _, q := range l.queue {
+			var row buildLogRecord
+			if json.Unmarshal(q.line, &row) == nil && row.Message == "ready" {
+				rec = row
+				rec.Source = row.Source
+				if q.account != 0 {
+					l.queueMu.Unlock()
+					t.Fatalf("account = %d", q.account)
+				}
+			}
+		}
+		l.queueMu.Unlock()
+		if rec.Message == "ready" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if rec.Message != "ready" || rec.Source != "build" || rec.RuntimeVersionID != "rv" {
+		t.Fatalf("queued line = %+v", rec)
+	}
+	select {
+	case err := <-errc:
+		t.Fatalf("command exited before the line was queued: %v", err)
+	default:
+	}
+}
+
+func TestRunCaptureReturnsTextAndQueuesIt(t *testing.T) {
+	l := testLogCapture()
+	l.configure("http://logs")
+	a := &Agent{logs: l}
+	meta := buildLogMeta{AllowZero: true, RuntimeVersionID: "rv", RunnerID: "runner"}
+	out, err := a.runCapture(meta, "/bin/echo", "hello")
+	if err != nil || strings.TrimSpace(out) != "hello" {
+		t.Fatalf("out=%q err=%v", out, err)
+	}
+	if len(l.queue) != 1 || l.queue[0].account != 0 {
+		t.Fatalf("queue = %+v", l.queue)
+	}
+	var rec buildLogRecord
+	if err := json.Unmarshal(l.queue[0].line, &rec); err != nil || rec.Message != "hello" || rec.Source != "build" {
+		t.Fatalf("record = %+v %v", rec, err)
 	}
 }
 

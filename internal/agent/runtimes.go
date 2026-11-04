@@ -75,7 +75,7 @@ func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) 
 		}
 		a.log.Info("building runtime version", "runtime", rv.Runtime, "version", rv.Version)
 		a.reportRuntime(ctx, rv, "building", "")
-		if err := a.buildTemplate(rv); err != nil {
+		if err := a.buildTemplate(snap.Runner.ID, rv); err != nil {
 			a.log.Error("runtime build failed", "runtime", rv.Runtime, "error", err)
 			a.reportRuntime(ctx, rv, "failed", err.Error())
 			continue
@@ -85,15 +85,20 @@ func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) 
 	}
 }
 
-func (a *Agent) buildTemplate(rv api.RuntimeVersion) error {
+func (a *Agent) buildTemplate(runnerID string, rv api.RuntimeVersion) error {
+	// Account 0 is the operator tenant. Service builds never use this path.
+	meta := buildLogMeta{AllowZero: true, RuntimeID: rv.Runtime, RuntimeVersionID: rv.ID, RunnerID: runnerID}
+	step := func(name string, args ...string) error {
+		return a.runStream(meta, name, args...)
+	}
 	ds, snapshot := a.templateDataset(rv)
 	if zfsExists(ds) {
 		// A half-built template from an interrupted build; start over.
-		if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+		if err := step("zfs", "destroy", "-r", ds); err != nil {
 			return err
 		}
 	}
-	if _, err := run("zfs", "create", "-p", ds); err != nil {
+	if err := step("zfs", "create", "-p", ds); err != nil {
 		return err
 	}
 	root, err := zfsMountpoint(ds)
@@ -111,30 +116,30 @@ func (a *Agent) buildTemplate(rv api.RuntimeVersion) error {
 	_ = json.Unmarshal(rv.SmokeTests, &smoke)
 	_ = json.Unmarshal(rv.Files, &files)
 
-	abi, err := run("pkg", "config", "abi")
+	abi, err := a.runCapture(meta, "pkg", "config", "abi")
 	if err != nil {
 		return err
 	}
-	osv, _ := run("uname", "-U")
+	osv, _ := a.runCapture(meta, "uname", "-U")
 	pkg := []string{"--rootdir", root, "-o", "ABI=" + strings.TrimSpace(abi), "-o", "OSVERSION=" + strings.TrimSpace(osv)}
 
 	// pkg verifies signatures with keys inside the root.
-	if _, err := run("install", "-d", filepath.Join(root, "usr/share/keys")); err != nil {
+	if err := step("install", "-d", filepath.Join(root, "usr/share/keys")); err != nil {
 		return err
 	}
-	if _, err := run("sh", "-c", "cp -R /usr/share/keys/pkg* "+shellQuote(filepath.Join(root, "usr/share/keys"))+"/"); err != nil {
+	if err := step("sh", "-c", "cp -R /usr/share/keys/pkg* "+shellQuote(filepath.Join(root, "usr/share/keys"))+"/"); err != nil {
 		return err
 	}
-	if _, err := run("pkg", append(pkg, append([]string{"install", "-y", "--repository", "FreeBSD-base"}, base...)...)...); err != nil {
+	if err := step("pkg", append(pkg, append([]string{"install", "-y", "--repository", "FreeBSD-base"}, base...)...)...); err != nil {
 		return err
 	}
 	if len(pkgs) > 0 {
-		if _, err := run("pkg", append(pkg, append([]string{"install", "-y", "--repository", "FreeBSD-ports"}, pkgs...)...)...); err != nil {
+		if err := step("pkg", append(pkg, append([]string{"install", "-y", "--repository", "FreeBSD-ports"}, pkgs...)...)...); err != nil {
 			return err
 		}
 	}
 
-	if _, err := run("pw", "-R", root, "useradd", "svc", "-u", "1000", "-d", "/home/svc", "-s", "/usr/sbin/nologin", "-c", "angelcloud service"); err != nil {
+	if err := step("pw", "-R", root, "useradd", "svc", "-u", "1000", "-d", "/home/svc", "-s", "/usr/sbin/nologin", "-c", "angelcloud service"); err != nil {
 		return err
 	}
 	for _, d := range []string{"srv", "var/run", "tmp"} {
@@ -142,7 +147,7 @@ func (a *Agent) buildTemplate(rv api.RuntimeVersion) error {
 			return err
 		}
 	}
-	if _, err := run("install", "-d", "-o", "1000", "-g", "1000", filepath.Join(root, "home/svc")); err != nil {
+	if err := step("install", "-d", "-o", "1000", "-g", "1000", filepath.Join(root, "home/svc")); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(root, "etc/resolv.conf"), []byte("nameserver "+jailResolver+"\n"), 0o644); err != nil {
@@ -162,41 +167,41 @@ func (a *Agent) buildTemplate(rv api.RuntimeVersion) error {
 		}
 	}
 	for _, c := range setup {
-		if _, err := run("chroot", root, "/bin/sh", "-c", c); err != nil {
+		if err := step("chroot", root, "/bin/sh", "-c", c); err != nil {
 			return err
 		}
 	}
 
 	// Jails never run /etc/rc, which is what reads the extra directories ports list
 	// under /usr/local/libdata/ldconfig (LLVM, Perl, and so on).
-	if _, err := run("chroot", root, "/bin/sh", "-c", ldconfigScript); err != nil {
+	if err := step("chroot", root, "/bin/sh", "-c", ldconfigScript); err != nil {
 		return err
 	}
-	if err := checkLibraries(root); err != nil {
+	if err := a.checkLibraries(meta, root); err != nil {
 		return err
 	}
 	for _, c := range smoke {
-		if _, err := run("chroot", root, "/bin/sh", "-c", c); err != nil {
+		if err := step("chroot", root, "/bin/sh", "-c", c); err != nil {
 			return fmt.Errorf("smoke test %q: %w", c, err)
 		}
 	}
 	_ = os.RemoveAll(filepath.Join(root, "var/cache/pkg"))
 	_ = os.RemoveAll(filepath.Join(root, "var/db/pkg/repos"))
 
-	if _, err := run("zfs", "snapshot", snapshot); err != nil {
+	if err := step("zfs", "snapshot", snapshot); err != nil {
 		return err
 	}
-	_, err = run("zfs", "set", "readonly=on", ds)
+	err = step("zfs", "set", "readonly=on", ds)
 	return err
 }
 
 // checkLibraries fails if any binary under /usr/local needs a library the template lacks.
 // Ports assume a full base system; the minimal jail set doesn't have everything.
-func checkLibraries(root string) error {
+func (a *Agent) checkLibraries(meta buildLogMeta, root string) error {
 	if _, err := os.Stat(filepath.Join(root, "usr/local")); err != nil {
 		return nil
 	}
-	out, _ := run("chroot", root, "/bin/sh", "-c",
+	out, _ := a.runCapture(meta, "chroot", root, "/bin/sh", "-c",
 		`find /usr/local -type f \( -perm -100 -o -name '*.so*' \) -exec ldd {} + 2>/dev/null | grep 'not found' | sort -u`)
 	if missing := strings.TrimSpace(out); missing != "" {
 		return fmt.Errorf("missing libraries:\n%s", missing)
