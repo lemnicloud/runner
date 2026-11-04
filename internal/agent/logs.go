@@ -55,6 +55,7 @@ type logRecord struct {
 	Slot        int    `json:"slot"`
 	RunnerID    string `json:"runner_id"`
 	Stream      string `json:"stream"`
+	Source      string `json:"source"`
 	Level       string `json:"level"`
 	LogID       string `json:"log_id"`
 	Truncated   bool   `json:"truncated,omitempty"`
@@ -260,7 +261,7 @@ func (l *logCapture) accept(datagram []byte, meta cellLogMetadata, received time
 		Message: message, Time: received.UTC().Format(time.RFC3339Nano),
 		NamespaceID: meta.NamespaceID, ServiceID: meta.ServiceID, ServiceName: meta.ServiceName,
 		ReleaseID: meta.ReleaseID, CellID: meta.CellID, Slot: meta.Slot, RunnerID: meta.RunnerID,
-		Stream: "combined", Level: level,
+		Stream: "combined", Source: "app", Level: level,
 		LogID:     meta.RunnerID + ":" + l.boot + ":" + strconv.FormatUint(l.seq.Add(1), 10),
 		Truncated: truncated,
 	}
@@ -419,7 +420,8 @@ func (l *logCapture) upload(base string, account int, batch []queuedLog) error {
 	query.Set("_msg_field", "_msg")
 	query.Set("_time_field", "_time")
 	// namespace_id stays a plain field. The tenant, not the stream, separates namespaces.
-	query.Set("_stream_fields", "service_id,stream")
+	// source is app for cell logs and http for edge access logs.
+	query.Set("_stream_fields", "service_id,stream,source")
 	endpoint.RawQuery = query.Encode()
 	ctx, cancel := context.WithTimeout(l.ctx, 10*time.Second)
 	defer cancel()

@@ -55,7 +55,7 @@ func TestLogRecordUsesTrustedMetadataAndTruncates(t *testing.T) {
 	if err := json.Unmarshal(l.queue[0].line, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.NamespaceID != "ns" || got.ServiceID != "service" || got.CellID != "cell" || got.RunnerID != "runner" {
+	if got.NamespaceID != "ns" || got.ServiceID != "service" || got.CellID != "cell" || got.RunnerID != "runner" || got.Source != "app" {
 		t.Fatalf("untrusted metadata replacement failed: %+v", got)
 	}
 	if !got.Truncated || len(got.Message) != maxLogMessageBytes || l.truncated.Load() != 1 {
@@ -162,7 +162,7 @@ func TestLoggingDisabledDropsImmediately(t *testing.T) {
 func TestUploadUsesVictoriaLogsJSONLineParameters(t *testing.T) {
 	var body string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/insert/jsonline" || r.URL.Query().Get("_msg_field") != "_msg" || r.URL.Query().Get("_time_field") != "_time" || r.URL.Query().Get("_stream_fields") != "service_id,stream" {
+		if r.URL.Path != "/insert/jsonline" || r.URL.Query().Get("_msg_field") != "_msg" || r.URL.Query().Get("_time_field") != "_time" || r.URL.Query().Get("_stream_fields") != "service_id,stream,source" {
 			t.Errorf("unexpected request: %s", r.URL.String())
 		}
 		if r.Header.Get("AccountID") != "7" || r.Header.Get("ProjectID") != "0" {
