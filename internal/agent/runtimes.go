@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"angelcloud/backend/api"
@@ -107,14 +106,14 @@ func (a *Agent) buildTemplate(runnerID string, rv api.RuntimeVersion) error {
 	}
 
 	var base, pkgs, setup, smoke []string
-	var files []struct {
-		Path, Contents, Mode string
-	}
+	var files []api.RuntimeFile
 	_ = json.Unmarshal(rv.BasePackages, &base)
 	_ = json.Unmarshal(rv.Packages, &pkgs)
 	_ = json.Unmarshal(rv.SetupCommands, &setup)
 	_ = json.Unmarshal(rv.SmokeTests, &smoke)
-	_ = json.Unmarshal(rv.Files, &files)
+	if err := json.Unmarshal(rv.Files, &files); err != nil {
+		return fmt.Errorf("runtime files: %w", err)
+	}
 
 	abi, err := a.runCapture(meta, "pkg", "config", "abi")
 	if err != nil {
@@ -153,19 +152,10 @@ func (a *Agent) buildTemplate(runnerID string, rv api.RuntimeVersion) error {
 	if err := os.WriteFile(filepath.Join(root, "etc/resolv.conf"), []byte("nameserver "+jailResolver+"\n"), 0o644); err != nil {
 		return err
 	}
-	for _, f := range files {
-		mode, err := strconv.ParseUint(f.Mode, 8, 32)
-		if err != nil {
-			mode = 0o644
-		}
-		p := filepath.Join(root, filepath.Clean("/"+f.Path))
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(p, []byte(f.Contents), os.FileMode(mode)); err != nil {
-			return err
-		}
+	if err := installRuntimeFiles(root, files); err != nil {
+		return err
 	}
+
 	for _, c := range setup {
 		if err := step("chroot", root, "/bin/sh", "-c", c); err != nil {
 			return err
