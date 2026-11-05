@@ -58,25 +58,25 @@ func TestResourceHidingOnHost(t *testing.T) {
 	before := sysctlForTest(t, "security.mac.angelcloud.denied")
 	for _, jail := range targets {
 		for _, name := range denied {
-			if out, err := run("jexec", jail, "sysctl", "-n", name); err == nil {
+			if out, err := run("jexec", jail, "sysctl", "-n", name); err == nil && strings.TrimSpace(out) != "" {
 				t.Errorf("%s read protected %s: %s", jail, name, strings.TrimSpace(out))
 			}
 		}
-		if _, err := run("jexec", jail, "sysctl", "-n", "vm.stats.vm.v_page_size"); err != nil {
-			t.Errorf("%s cannot read page size: %v", jail, err)
+		if out, err := run("jexec", jail, "sysctl", "-n", "vm.stats.vm.v_page_size"); err != nil || strings.TrimSpace(out) == "" {
+			t.Errorf("%s cannot read page size: %v: %s", jail, err, strings.TrimSpace(out))
 		}
 		for _, name := range allowedCPU {
-			if _, err := run("jexec", jail, "sysctl", "-n", name); err != nil {
-				t.Errorf("%s cannot read CPU information %s: %v", jail, name, err)
+			if out, err := run("jexec", jail, "sysctl", "-n", name); err != nil || strings.TrimSpace(out) == "" {
+				t.Errorf("%s cannot read CPU information %s: %v: %s", jail, name, err, strings.TrimSpace(out))
 			}
 		}
 	}
 	for _, name := range denied {
-		if _, err := run("jexec", unrelated, "sysctl", "-n", name); err != nil {
-			t.Errorf("unrelated jail cannot read %s: %v", name, err)
+		if out, err := run("jexec", unrelated, "sysctl", "-n", name); err != nil || strings.TrimSpace(out) == "" {
+			t.Errorf("unrelated jail cannot read %s: %v: %s", name, err, strings.TrimSpace(out))
 		}
-		if _, err := run("sysctl", "-n", name); err != nil {
-			t.Errorf("host cannot read %s: %v", name, err)
+		if out, err := run("sysctl", "-n", name); err != nil || strings.TrimSpace(out) == "" {
+			t.Errorf("host cannot read %s: %v: %s", name, err, strings.TrimSpace(out))
 		}
 	}
 	after := sysctlForTest(t, "security.mac.angelcloud.denied")

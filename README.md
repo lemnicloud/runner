@@ -22,7 +22,7 @@ The policy cannot be replaced while loaded. Use a maintenance window for each ru
 2. Run `make deploy HOST=<runner-host>`. The playbook installs the new module in `/boot/modules`. If an older `mac_angelcloud` is already active, the final version check intentionally fails and the new runner refuses to start until reboot.
 3. Reboot the host with `ssh <runner-host> sudo shutdown -r now`. This loads the new module before the runner and recreates every cell with the new jail parameters.
 4. After the host returns, verify `sysctl -n security.mac.angelcloud.version` prints the version required by `internal/agent/resourcehide.go`, `kldstat -q -m mac_angelcloud` succeeds, and `service angelcloud_runner status` reports running.
-5. Run the host tests below, or at minimum enter a cell and verify `df -h` lists only attached volumes and `sysctl -n hw.physmem` fails with `Operation not permitted`.
+5. Run the host tests below, or at minimum enter a cell and verify `df -h` lists only attached volumes and `sysctl -n hw.physmem` returns no value.
 6. Resume user deploys after all expected cells report healthy.
 
 ### Settings in `runner.json`
