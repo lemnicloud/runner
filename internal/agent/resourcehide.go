@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-const resourcePolicyVersion = "3"
+const resourcePolicyVersion = "4"
 
 // requireResourceHiding is the fail-closed boundary for tenant code. The MAC
 // policy cannot be unloaded once active, but checking at process startup and

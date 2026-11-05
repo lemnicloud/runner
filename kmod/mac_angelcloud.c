@@ -2,9 +2,10 @@
  * mac_angelcloud - hide host resource information from AngelCloud workloads.
  *
  * AngelCloud cell jails are named c<id>g<generation>; build jails are named
- * b<id>.  Reads of host-wide CPU metrics, memory, ZFS ARC and swap sysctls
- * from those jails fail with EPERM.  CPU identity, capacity and topology
- * remain available.  The host and unrelated jails are unaffected.
+ * b<id>.  Reads of host load, dynamic CPU telemetry, memory, ZFS ARC and swap
+ * sysctls from those jails fail with EPERM.  CPU identity, capacity, topology
+ * and time counters remain available.  The host and unrelated jails are
+ * unaffected.
  */
 
 #include <sys/param.h>
@@ -19,7 +20,7 @@
 
 #include <security/mac/mac_policy.h>
 
-#define ANGELCLOUD_POLICY_VERSION "3"
+#define ANGELCLOUD_POLICY_VERSION "4"
 
 static SYSCTL_NODE(_security_mac, OID_AUTO, angelcloud,
     CTLFLAG_RD | CTLFLAG_MPSAFE, 0, "AngelCloud resource filter");
@@ -34,11 +35,9 @@ SYSCTL_ULONG(_security_mac_angelcloud, OID_AUTO, denied, CTLFLAG_RD,
 
 /* A trailing dot denies a whole subtree; all other entries match exactly. */
 static const char *const angelcloud_deny[] = {
-	/* Host load and CPU use. */
+	/* Host load. CPU time counters remain available for runtime APIs. */
 	"vm.loadavg",
 	"vm.vmtotal",
-	"kern.cp_time",
-	"kern.cp_times",
 	/* Physical memory capacity and use. */
 	"hw.physmem",
 	"hw.realmem",

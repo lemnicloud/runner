@@ -39,7 +39,7 @@ func TestResourceHidingOnHost(t *testing.T) {
 	}
 
 	denied := []string{
-		"vm.loadavg", "kern.cp_time",
+		"vm.loadavg",
 		"hw.physmem", "vm.stats.vm.v_free_count", "vfs.bufspace",
 		"kstat.zfs.misc.arcstats.size", "vm.swap_total",
 	}
@@ -53,7 +53,7 @@ func TestResourceHidingOnHost(t *testing.T) {
 	}
 	allowedCPU := []string{
 		"hw.ncpu", "hw.model", "hw.clockrate", "kern.smp.cpus",
-		"kern.sched.topology_spec",
+		"kern.sched.topology_spec", "kern.cp_time", "kern.cp_times",
 	}
 	before := sysctlForTest(t, "security.mac.angelcloud.denied")
 	for _, jail := range targets {
