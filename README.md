@@ -10,6 +10,21 @@ An admin prepares each host once; after that the runner manages everything per c
 
 On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use [`deploy/angelcloud-runner.service/`](deploy/angelcloud-runner.service/ansible.yaml) instead of the steps below. Copy the folder there, add the binary to `bin/` and the pool's join token to `join-token` (`0600`), and run its `ansible.yaml`. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, the `unbound` package as the cells' resolver (the host's own DNS is untouched), the ZFS dataset (mounted in the folder), the pf blocks (checked with `pfctl -n` but not loaded: reloading pf also resets tables defined in `pf.conf`, so you pick the moment), and the `angelcloud_runner` service. It also writes `dummynet_load="YES"` to `/boot/loader.conf` and loads dummynet immediately, so per-cell network caps survive a reboot without one now. Runner process logs go to `/data/log/angelcloud/`; service logs go directly from in-memory Unix sockets to VictoriaLogs.
 
+The playbook also builds and loads `mac_angelcloud`, a non-unloadable FreeBSD MAC policy that denies host CPU, RAM, ZFS ARC and swap sysctls to cell and build jails. It also hides filesystem statistics for the jail root, release and runtime mounts; only attached customer volumes below `/srv` remain visible to `df` and `statfs`. It downloads the matching release's `src.txz`, verifies it against the FreeBSD release `MANIFEST`, installs the module in `/boot/modules`, and loads it at boot. The runner fails closed when the module is absent or its policy version is wrong. A policy update needs a maintenance reboot because the active policy is intentionally not unloadable.
+
+Cells use `enforce_statfs=1`, while the policy permits mount statistics only for mounts strictly below `/srv/`, where the runner exclusively mounts customer volumes. `df` and `getfsstat(2)` therefore omit the jail root, release, devfs and private runtime mounts; direct `statfs(2)` calls on them fail with `EPERM`. Attached volumes report their own ZFS `refquota`. Build jails have no volume mounts, so they see no filesystem-capacity information.
+
+### Activating a kernel-policy update
+
+The policy cannot be replaced while loaded. Use a maintenance window for each runner:
+
+1. Announce a maintenance window and pause user deploys. AngelCloud does not have a working runner-drain/evacuation workflow yet, so cells on this runner will be unavailable during its reboot.
+2. Run `make deploy HOST=<runner-host>`. The playbook installs the new module in `/boot/modules`. If an older `mac_angelcloud` is already active, the final version check intentionally fails and the new runner refuses to start until reboot.
+3. Reboot the host with `ssh <runner-host> sudo shutdown -r now`. This loads the new module before the runner and recreates every cell with the new jail parameters.
+4. After the host returns, verify `sysctl -n security.mac.angelcloud.version` prints the version required by `internal/agent/resourcehide.go`, `kldstat -q -m mac_angelcloud` succeeds, and `service angelcloud_runner status` reports running.
+5. Run the host tests below, or at minimum enter a cell and verify `df -h` lists only attached volumes and `sysctl -n hw.physmem` fails with `Operation not permitted`.
+6. Resume user deploys after all expected cells report healthy.
+
 ### Settings in `runner.json`
 
 | Key | Default | |
@@ -25,6 +40,8 @@ On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use
 Cell environment files always live on the `/var/run/angel` tmpfs: they hold secrets.
 
 ### 1. Kernel and sysctls
+
+`mac_angelcloud` is mandatory. The Ansible playbook installs it automatically. A manually managed host must build [`kmod/mac_angelcloud.c`](kmod/mac_angelcloud.c) against sources matching its kernel, install `mac_angelcloud.ko` in `/boot/modules`, add `mac_angelcloud_load="YES"` to `/boot/loader.conf`, and load it before starting the runner.
 
 ```sh
 echo 'kern.racct.enable=1' >> /boot/loader.conf     # rctl (needs a reboot)
@@ -164,3 +181,16 @@ It removes its jail, anchor, pipes and interface after each case. Index 100 must
 GOOS=freebsd GOARCH=amd64 go test -c -tags loghost -o agent.test ./internal/agent
 ANGEL_LOGHOST_ROOT=/path/to/throwaway-runtime-root ./agent.test -test.run '^TestFreeBSDDaemonSyslogReconnect$' -test.v
 ```
+
+## Checking resource hiding on a host
+
+`internal/agent/kmodhost_test.go` creates temporary cell-shaped, build-shaped and unrelated jails. It verifies that protected sysctls fail only in AngelCloud workloads, harmless page-size information remains available, and the policy's denied counter advances. Its disk test additionally needs a throwaway writable clone of a runtime root; it verifies that only a volume mounted below `/srv` is visible:
+
+```sh
+GOOS=freebsd GOARCH=amd64 go test -c -tags kmodhost -o agent.test ./internal/agent
+sudo ANGEL_KMODHOST=1 ./agent.test -test.run '^TestResourceHidingOnHost$' -test.v
+sudo ANGEL_KMODHOST=1 ANGEL_KMODHOST_ROOT=/path/to/throwaway-runtime-clone \
+  ./agent.test -test.run '^TestDiskVisibilityOnHost$' -test.v
+```
+
+Use `GOARCH=arm64` on an arm64 runner. The test removes every jail it creates.

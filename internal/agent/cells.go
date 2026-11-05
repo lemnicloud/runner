@@ -170,6 +170,9 @@ func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtim
 }
 
 func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.RuntimeVersion, lc *localCell) error {
+	if err := requireResourceHiding(); err != nil {
+		return err
+	}
 	lc.Generation++
 	id, name := cell.ID, jailName(cell.ID, lc.Generation)
 	hostIP, jailIP := addresses(snap.Runner.JailSubnet, lc.Index)
@@ -292,7 +295,8 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 	mount.devfs;
 	devfs_ruleset = 10;
 	mount.fstab = "%s";
-	enforce_statfs = 2;
+	# mac_angelcloud exposes only customer volume mounts below /srv.
+	enforce_statfs = 1;
 	securelevel = 2;
 	children.max = 0;
 	allow.set_hostname = 0; allow.raw_sockets = 0; allow.mount = 0; allow.chflags = 0;

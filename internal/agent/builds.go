@@ -95,6 +95,9 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 
 // build runs a release's build script. Output is shipped as it is written.
 func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersion, subnet string, index int, checkout string, meta buildLogMeta) error {
+	if err := requireResourceHiding(); err != nil {
+		return err
+	}
 	name := buildJailName(rel.ID)
 	_, template := a.templateDataset(rv)
 	ds := a.buildDataset(rel.ID)
@@ -166,7 +169,8 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	mount.devfs;
 	devfs_ruleset = 10;
 	mount.fstab = "%s";
-	enforce_statfs = 2;
+	# mac_angelcloud hides every build-jail filesystem from statfs.
+	enforce_statfs = 1;
 	securelevel = 2;
 	children.max = 0;
 	allow.set_hostname = 0; allow.raw_sockets = 0; allow.mount = 0; allow.chflags = 0;

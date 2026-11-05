@@ -16,6 +16,9 @@
     acr_resolver: 100.96.0.53                          # the cells' DNS resolver, on lo1
     acr_zfs_arc_max: ""                                # bytes; set to cap the ARC (cells' memory caps can add up to all of RAM, or more)
     acr_metrics_listen: 127.0.0.1:9101                 # Prometheus exporter (GET /metrics); "" turns it off
+    acr_dist_site: https://download.freebsd.org/releases
+    acr_kmod_version: "2"
+    acr_kmod_dir: "{{ acr_root }}/data/kmod"
 
   # angelcloud's runner: runs cells (one jail each) from the backend's desired state.
   # Copy the binary to bin/, put the pool's join token in join-token (0600) for the first
@@ -33,6 +36,7 @@
         - { path: "{{ acr_conf }}", mode: "0755" }
         - { path: "{{ acr_conf }}/unbound", mode: "0755" }
         - { path: "{{ acr_root }}/data", mode: "0700" }
+        - { path: "{{ acr_kmod_dir }}", mode: "0755" }
         - { path: "{{ acr_root }}/jails", mode: "0700" }       # generated jail.conf/fstab/rctl per cell
         - { path: "{{ acr_log_dir }}", mode: "0755" }
 
@@ -61,6 +65,134 @@
       notify: Restart angelcloud_runner
 
     # --- Kernel and devices ---
+    # Host resource sysctls are global on FreeBSD. This MAC policy denies them to cell
+    # and build jails. It is deliberately non-unloadable, so an update takes effect on
+    # the next reboot without ever leaving running workloads temporarily unfiltered.
+    - name: Read kernel release
+      ansible.builtin.command: freebsd-version -k
+      register: acr_kernel_release_raw
+      changed_when: false
+
+    - name: Read kernel machine and processor architectures
+      ansible.builtin.command: "uname {{ item }}"
+      loop:
+        - -m
+        - -p
+      register: acr_kernel_arch_raw
+      changed_when: false
+
+    - name: Set kernel module source coordinates
+      ansible.builtin.set_fact:
+        acr_kernel_release: "{{ acr_kernel_release_raw.stdout | trim | regex_replace('-p[0-9]+$', '') }}"
+        acr_kernel_machine: "{{ acr_kernel_arch_raw.results[0].stdout | trim }}"
+        acr_kernel_processor: "{{ acr_kernel_arch_raw.results[1].stdout | trim }}"
+
+    - name: Require a release kernel for verified kernel sources
+      ansible.builtin.assert:
+        that: acr_kernel_release is match('^[0-9]+\\.[0-9]+-RELEASE$')
+        fail_msg: >-
+          {{ acr_kernel_release }} is not a RELEASE kernel. Install matching sources in
+          /usr/src before deploying mac_angelcloud, or add a verified source archive flow.
+
+    - name: Set kernel source paths
+      ansible.builtin.set_fact:
+        acr_kmod_cache: "{{ acr_kmod_dir }}/{{ acr_kernel_release }}-{{ acr_kernel_machine }}"
+        acr_kmod_url: "{{ acr_dist_site }}/{{ acr_kernel_machine }}/{{ acr_kernel_processor }}/{{ acr_kernel_release }}"
+
+    - name: Create kernel module cache and build directories
+      ansible.builtin.file:
+        state: directory
+        path: "{{ item }}"
+        owner: root
+        group: wheel
+        mode: "0755"
+      loop:
+        - "{{ acr_kmod_cache }}"
+        - "{{ acr_kmod_dir }}/build"
+
+    - name: Download FreeBSD release manifest
+      ansible.builtin.get_url:
+        url: "{{ acr_kmod_url }}/MANIFEST"
+        dest: "{{ acr_kmod_cache }}/MANIFEST"
+        owner: root
+        group: wheel
+        mode: "0644"
+
+    - name: Read source archive checksum from manifest
+      ansible.builtin.shell: |
+        awk -F '\t' '$1 == "src.txz" && $2 ~ /^[0-9a-f]{64}$/ { print $2; exit }' \
+          {{ (acr_kmod_cache ~ '/MANIFEST') | quote }}
+      register: acr_src_checksum
+      changed_when: false
+      failed_when: acr_src_checksum.stdout | length != 64
+
+    - name: Download verified matching kernel sources
+      ansible.builtin.get_url:
+        url: "{{ acr_kmod_url }}/src.txz"
+        dest: "{{ acr_kmod_cache }}/src.txz"
+        checksum: "sha256:{{ acr_src_checksum.stdout }}"
+        owner: root
+        group: wheel
+        mode: "0644"
+
+    - name: Extract kernel sources
+      ansible.builtin.command:
+        cmd: >-
+          tar -xf {{ (acr_kmod_cache ~ '/src.txz') | quote }}
+          -C {{ acr_kmod_cache | quote }} usr/src/sys
+        creates: "{{ acr_kmod_cache }}/usr/src/sys/conf/newvers.sh"
+
+    - name: Copy mac_angelcloud source
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/kmod/{{ item }}"
+        dest: "{{ acr_kmod_dir }}/build/{{ item }}"
+        owner: root
+        group: wheel
+        mode: "0644"
+      loop:
+        - mac_angelcloud.c
+        - Makefile
+      register: acr_kmod_source
+
+    - name: Build mac_angelcloud
+      ansible.builtin.command:
+        cmd: >-
+          make SYSDIR={{ (acr_kmod_cache ~ '/usr/src/sys') | quote }} clean all
+        chdir: "{{ acr_kmod_dir }}/build"
+
+    - name: Install mac_angelcloud
+      ansible.builtin.copy:
+        src: "{{ acr_kmod_dir }}/build/mac_angelcloud.ko"
+        dest: /boot/modules/mac_angelcloud.ko
+        remote_src: true
+        owner: root
+        group: wheel
+        mode: "0555"
+
+    - name: Load mac_angelcloud at boot
+      ansible.builtin.lineinfile:
+        path: /boot/loader.conf
+        create: true
+        mode: "0644"
+        regexp: '^mac_angelcloud_load='
+        line: mac_angelcloud_load="YES"
+
+    - name: Read active mac_angelcloud version
+      ansible.builtin.command: sysctl -n security.mac.angelcloud.version
+      register: acr_kmod_active
+      changed_when: false
+      failed_when: false
+
+    - name: Load mac_angelcloud now
+      ansible.builtin.command: kldload /boot/modules/mac_angelcloud.ko
+      when: acr_kmod_active.rc != 0
+
+    - name: Verify active mac_angelcloud version
+      ansible.builtin.command: sysctl -n security.mac.angelcloud.version
+      register: acr_kmod_verified
+      changed_when: false
+      failed_when: acr_kmod_verified.stdout | trim != acr_kmod_version
+
     - name: Cap the ZFS ARC
       ansible.posix.sysctl:
         name: vfs.zfs.arc.max

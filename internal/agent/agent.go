@@ -55,6 +55,9 @@ func New(cfg *Config, log *slog.Logger) *Agent {
 }
 
 func (a *Agent) Run(ctx context.Context) error {
+	if err := requireResourceHiding(); err != nil {
+		return err
+	}
 	st, err := loadState(a.cfg.StateFile)
 	if err != nil {
 		return err
