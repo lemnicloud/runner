@@ -9,8 +9,8 @@
     acr_conf: "{{ acr_root }}/conf"
     acr_log_dir: /data/log/angelcloud
     acr_backend_url: http://127.0.0.1:3000
-    acr_name: "{{ ansible_hostname }}"                 # unique per runner
-    acr_private_address: "{{ ansible_default_ipv4.address | default('') }}"
+    acr_name: "{{ ansible_facts['hostname'] }}"                 # unique per runner
+    acr_private_address: "{{ ansible_facts.get('default_ipv4', {}).get('address', '') }}"
     acr_zfs_dataset: zroot/angelcloud
     acr_zfs_mountpoint: /angelcloud
     acr_pf_conf: /data/etc/pf.conf
