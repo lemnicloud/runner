@@ -8,7 +8,7 @@ Design docs live in the `docs` repository.
 
 An admin prepares each host once; after that the runner manages everything per cell. The files referenced here are in [`etc/`](etc). Requires FreeBSD 15 with ZFS.
 
-On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use [`deploy/angelcloud-runner.service/`](deploy/angelcloud-runner.service/ansible.yaml) instead of the steps below. Copy the folder there, add the binary to `bin/` and the pool's join token to `join-token` (`0600`), and run its `ansible.yaml`. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, the `unbound` package as the cells' resolver (the host's own DNS is untouched), the ZFS dataset (mounted in the folder), the pf blocks (checked with `pfctl -n` but not loaded: reloading pf also resets tables defined in `pf.conf`, so you pick the moment), and the `angelcloud_runner` service. It also writes `dummynet_load="YES"` to `/boot/loader.conf` and loads dummynet immediately, so per-cell network caps survive a reboot without one now. Runner process logs go to `/data/log/angelcloud/`; service logs go directly from in-memory Unix sockets to VictoriaLogs.
+On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use [`deploy/angelcloud-runner.service/`](deploy/angelcloud-runner.service/ansible.yaml) instead of the steps below. Copy the folder there, add the binary to `bin/` and the pool's join token to `join-token` (`0600`), and run its `ansible.yaml`. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, the `unbound` package as the cells' resolver (the host's own DNS is untouched), the ZFS dataset (mounted at `/angelcloud`), the pf blocks (checked with `pfctl -n` but not loaded: reloading pf also resets tables defined in `pf.conf`, so you pick the moment), and the `angelcloud_runner` service. It also writes `dummynet_load="YES"` to `/boot/loader.conf` and loads dummynet immediately, so per-cell network caps survive a reboot without one now. Runner process logs go to `/data/log/angelcloud/`; service logs go directly from in-memory Unix sockets to VictoriaLogs.
 
 The playbook also builds and loads `mac_angelcloud`, a non-unloadable FreeBSD MAC policy that denies host CPU, RAM, ZFS ARC and swap sysctls to cell and build jails. It also hides filesystem statistics for the jail root, release and runtime mounts; only attached customer volumes below `/srv` remain visible to `df` and `statfs`. It downloads the matching release's `src.txz`, verifies it against the FreeBSD release `MANIFEST`, installs the module in `/boot/modules`, and loads it at boot. The runner fails closed when the module is absent or its policy version is wrong. A policy update needs a maintenance reboot because the active policy is intentionally not unloadable.
 
@@ -79,12 +79,12 @@ On a VM behind a resolver that breaks DNSSEC (the macOS NAT resolver, for exampl
 ### 4. Storage and directories
 
 ```sh
-zfs create -o compression=zstd -o atime=off -o setuid=off zroot/angelcloud
+zfs create -o compression=zstd -o atime=off -o setuid=off -o mountpoint=/angelcloud zroot/angelcloud
 echo 'tmpfs	/var/run/angel	tmpfs	rw,mode=0700	0	0' >> /etc/fstab   # cell env files (secrets) never touch ZFS
 install -d -m 0700 /var/run/angel /var/db/angel/jails
 ```
 
-The runner creates the datasets under `zroot/angelcloud` (`templates`, `repos`, `jails`, `volumes`) as it needs them. A different prefix goes in `zfs_prefix`.
+The runner creates the datasets under `zroot/angelcloud` (`templates`, `repos`, `jails`, `volumes`) as it needs them. They inherit the parent dataset's `/angelcloud` mountpoint. A different dataset prefix goes in `zfs_prefix`.
 
 ### 5. Install, register and start
 

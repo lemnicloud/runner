@@ -12,6 +12,7 @@
     acr_name: "{{ ansible_hostname }}"                 # unique per runner
     acr_private_address: "{{ ansible_default_ipv4.address | default('') }}"
     acr_zfs_dataset: zroot/angelcloud
+    acr_zfs_mountpoint: /angelcloud
     acr_pf_conf: /data/etc/pf.conf
     acr_resolver: 100.96.0.53                          # the cells' DNS resolver, on lo1
     acr_zfs_arc_max: ""                                # bytes; set to cap the ARC (cells' memory caps can add up to all of RAM, or more)
@@ -245,11 +246,15 @@
         state: mounted
 
     # --- Storage ---
-    - name: Create the ZFS dataset
+    - name: Create or relocate the ZFS dataset
       ansible.builtin.shell: |
-        zfs list -H -o name {{ acr_zfs_dataset | quote }} >/dev/null 2>&1 && exit 0
+        if zfs list -H -o name {{ acr_zfs_dataset | quote }} >/dev/null 2>&1; then
+          current=$(zfs get -H -o value mountpoint {{ acr_zfs_dataset | quote }})
+          [ "$current" = {{ acr_zfs_mountpoint | quote }} ] && exit 0
+          zfs set mountpoint={{ acr_zfs_mountpoint | quote }} {{ acr_zfs_dataset | quote }} && exit 99
+        fi
         zfs create -o compression=zstd -o atime=off -o setuid=off \
-          -o mountpoint={{ (acr_root ~ '/zfs') | quote }} {{ acr_zfs_dataset | quote }} && exit 99
+          -o mountpoint={{ acr_zfs_mountpoint | quote }} {{ acr_zfs_dataset | quote }} && exit 99
       register: acr_zfs
       changed_when: acr_zfs.rc == 99
       failed_when: acr_zfs.rc not in [0, 99]
