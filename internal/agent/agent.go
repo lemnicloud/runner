@@ -38,6 +38,7 @@ type Agent struct {
 	reported map[string]api.CellStatus
 	done     map[string]bool // releases already checked out, so a stale snapshot doesn't redo them
 	// Last status sent per volume, so unchanged volumes aren't reported every pass.
+	fileLocks       sync.Map
 	reportedVolumes map[string]api.VolumeStatus
 	// Builds running in this process: release → service.
 	building map[string]string
@@ -86,6 +87,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	go a.heartbeatLoop(ctx)
 	go a.resyncLoop(ctx)
 	go a.shellLoop(ctx)
+	go a.fileLoop(ctx)
 	return a.watchLoop(ctx)
 }
 

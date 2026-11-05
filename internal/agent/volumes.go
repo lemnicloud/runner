@@ -26,29 +26,38 @@ func (a *Agent) volumeDataset(namespaceID, volumeID string) string {
 // the backend marks deleted is ever destroyed: one missing from the snapshot is left alone.
 func (a *Agent) reconcileVolumes(ctx context.Context, snap *api.WatchResponse) {
 	for _, v := range snap.Volumes {
-		ds := a.volumeDataset(v.NamespaceID, v.ID)
-		if v.DesiredState == "deleted" {
-			if zfsExists(ds) {
-				if _, err := run("zfs", "destroy", "-r", ds); err != nil {
-					a.log.Error("destroying volume", "volume", v.ID, "error", err)
-					continue // busy (a stopping cell still has it mounted): next pass
-				}
-				a.log.Info("volume destroyed", "volume", v.ID)
-			}
-			a.report(ctx, "/internal/volumes/"+v.ID+"/status", api.VolumeStatus{Destroyed: true})
+		lock := a.volumeFileLock(v.ID)
+		if !lock.TryLock() {
 			continue
 		}
-		status := api.VolumeStatus{Status: "ready"}
-		if err := ensureVolume(ds, v.SizeMB); err != nil {
-			a.log.Error("preparing volume", "volume", v.ID, "error", err)
-			status = api.VolumeStatus{Status: "failed", Error: "The volume couldn't be prepared. If this keeps happening, contact your administrator."}
-		} else if used, err := run("zfs", "get", "-Hp", "-o", "value", "used", ds); err == nil {
-			status.UsedBytes, _ = strconv.ParseInt(strings.TrimSpace(used), 10, 64)
+		a.reconcileVolume(ctx, v)
+		lock.Unlock()
+	}
+}
+
+func (a *Agent) reconcileVolume(ctx context.Context, v api.Volume) {
+	ds := a.volumeDataset(v.NamespaceID, v.ID)
+	if v.DesiredState == "deleted" {
+		if zfsExists(ds) {
+			if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+				a.log.Error("destroying volume", "volume", v.ID, "error", err)
+				return // busy (a stopping cell still has it mounted): next pass
+			}
+			a.log.Info("volume destroyed", "volume", v.ID)
 		}
-		if prev, ok := a.reportedVolumes[v.ID]; !ok || prev != status {
-			a.reportedVolumes[v.ID] = status
-			a.report(ctx, "/internal/volumes/"+v.ID+"/status", status)
-		}
+		a.report(ctx, "/internal/volumes/"+v.ID+"/status", api.VolumeStatus{Destroyed: true})
+		return
+	}
+	status := api.VolumeStatus{Status: "ready"}
+	if err := ensureVolume(ds, v.SizeMB); err != nil {
+		a.log.Error("preparing volume", "volume", v.ID, "error", err)
+		status = api.VolumeStatus{Status: "failed", Error: "The volume couldn't be prepared. If this keeps happening, contact your administrator."}
+	} else if used, err := run("zfs", "get", "-Hp", "-o", "value", "used", ds); err == nil {
+		status.UsedBytes, _ = strconv.ParseInt(strings.TrimSpace(used), 10, 64)
+	}
+	if prev, ok := a.reportedVolumes[v.ID]; !ok || prev != status {
+		a.reportedVolumes[v.ID] = status
+		a.report(ctx, "/internal/volumes/"+v.ID+"/status", status)
 	}
 }
 
