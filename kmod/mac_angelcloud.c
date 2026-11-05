@@ -2,8 +2,9 @@
  * mac_angelcloud - hide host resource information from AngelCloud workloads.
  *
  * AngelCloud cell jails are named c<id>g<generation>; build jails are named
- * b<id>.  Reads of host-wide CPU, memory, ZFS ARC and swap sysctls from those
- * jails fail with EPERM.  The host and unrelated jails are unaffected.
+ * b<id>.  Reads of host-wide CPU metrics, memory, ZFS ARC and swap sysctls
+ * from those jails fail with EPERM.  CPU identity, capacity and topology
+ * remain available.  The host and unrelated jails are unaffected.
  */
 
 #include <sys/param.h>
@@ -18,7 +19,7 @@
 
 #include <security/mac/mac_policy.h>
 
-#define ANGELCLOUD_POLICY_VERSION "2"
+#define ANGELCLOUD_POLICY_VERSION "3"
 
 static SYSCTL_NODE(_security_mac, OID_AUTO, angelcloud,
     CTLFLAG_RD | CTLFLAG_MPSAFE, 0, "AngelCloud resource filter");
@@ -38,15 +39,6 @@ static const char *const angelcloud_deny[] = {
 	"vm.vmtotal",
 	"kern.cp_time",
 	"kern.cp_times",
-	/* CPU capacity, topology, frequency and power-state use. */
-	"hw.ncpu",
-	"hw.ncpuonline",
-	"hw.clockrate",
-	"hw.model",
-	"kern.smp.",
-	"kern.sched.topology_spec",
-	"kern.sched.topology_spec_internal",
-	"dev.cpu.",
 	/* Physical memory capacity and use. */
 	"hw.physmem",
 	"hw.realmem",
@@ -76,6 +68,14 @@ static const char *const angelcloud_deny[] = {
 	"vm.swap_objects",
 	"vm.swap_fragmentation",
 	"vm.nswapdev",
+};
+
+/* Dynamic per-CPU telemetry; static dev.cpu information remains readable. */
+static const char *const angelcloud_cpu_metric_suffix[] = {
+	".cx_usage",
+	".cx_usage_counters",
+	".freq",
+	".temperature",
 };
 
 /* Runtime libraries need the page size, which is not host resource capacity. */
@@ -117,7 +117,7 @@ angelcloud_jail_name(const char *name)
 static bool
 angelcloud_name_denied(const char *name)
 {
-	size_t i, len;
+	size_t i, len, namelen;
 
 	for (i = 0; i < nitems(angelcloud_allow); i++)
 		if (strcmp(name, angelcloud_allow[i]) == 0)
@@ -128,6 +128,16 @@ angelcloud_name_denied(const char *name)
 			if (strncmp(name, angelcloud_deny[i], len) == 0)
 				return (true);
 		} else if (strcmp(name, angelcloud_deny[i]) == 0)
+			return (true);
+	}
+	if (strncmp(name, "dev.cpu.", sizeof("dev.cpu.") - 1) != 0)
+		return (false);
+	namelen = strlen(name);
+	for (i = 0; i < nitems(angelcloud_cpu_metric_suffix); i++) {
+		len = strlen(angelcloud_cpu_metric_suffix[i]);
+		if (namelen >= len &&
+		    strcmp(name + namelen - len,
+		    angelcloud_cpu_metric_suffix[i]) == 0)
 			return (true);
 	}
 	return (false);

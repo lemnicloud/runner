@@ -39,9 +39,21 @@ func TestResourceHidingOnHost(t *testing.T) {
 	}
 
 	denied := []string{
-		"vm.loadavg", "kern.cp_time", "hw.ncpu", "kern.smp.cpus",
+		"vm.loadavg", "kern.cp_time",
 		"hw.physmem", "vm.stats.vm.v_free_count", "vfs.bufspace",
 		"kstat.zfs.misc.arcstats.size", "vm.swap_total",
+	}
+	for _, name := range []string{
+		"dev.cpu.0.cx_usage", "dev.cpu.0.cx_usage_counters",
+		"dev.cpu.0.freq", "dev.cpu.0.temperature",
+	} {
+		if _, err := run("sysctl", "-n", name); err == nil {
+			denied = append(denied, name)
+		}
+	}
+	allowedCPU := []string{
+		"hw.ncpu", "hw.model", "hw.clockrate", "kern.smp.cpus",
+		"kern.sched.topology_spec",
 	}
 	before := sysctlForTest(t, "security.mac.angelcloud.denied")
 	for _, jail := range targets {
@@ -52,6 +64,11 @@ func TestResourceHidingOnHost(t *testing.T) {
 		}
 		if _, err := run("jexec", jail, "sysctl", "-n", "vm.stats.vm.v_page_size"); err != nil {
 			t.Errorf("%s cannot read page size: %v", jail, err)
+		}
+		for _, name := range allowedCPU {
+			if _, err := run("jexec", jail, "sysctl", "-n", name); err != nil {
+				t.Errorf("%s cannot read CPU information %s: %v", jail, name, err)
+			}
 		}
 	}
 	for _, name := range denied {
