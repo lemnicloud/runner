@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -37,7 +38,7 @@ func (a *Agent) runGRPCShell(ctx context.Context, open *runnerv1.OpenShell) {
 		_ = stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_StartError{StartError: &runnerv1.ShellStartError{Message: msg}}})
 		return
 	}
-	a.bridgeGRPCShell(ctx, open, stream)
+	a.bridgeGRPCShell(open, stream)
 }
 
 func (a *Agent) startShell(open *runnerv1.OpenShell) string {
@@ -54,7 +55,7 @@ func (a *Agent) startShell(open *runnerv1.OpenShell) string {
 	return ""
 }
 
-func (a *Agent) bridgeGRPCShell(ctx context.Context, open *runnerv1.OpenShell, stream runnerv1.Runner_ShellClient) {
+func (a *Agent) bridgeGRPCShell(open *runnerv1.OpenShell, stream runnerv1.Runner_ShellClient) {
 	a.mu.Lock()
 	lc := a.state.Cells[open.GetCellId()]
 	gen := 0
@@ -71,8 +72,16 @@ func (a *Agent) bridgeGRPCShell(ctx context.Context, open *runnerv1.OpenShell, s
 		_ = stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_StartError{StartError: &runnerv1.ShellStartError{Message: "The shell didn't start."}}})
 		return
 	}
-	cmd := exec.Command("jexec", "-U", "svc", jailName(open.GetCellId(), gen), "/bin/sh", "-c", "cd "+shellQuote(dir)+" && exec "+shellQuote(program))
-	cmd.Env = shellEnv(privateDir(open.GetCellId()) + "/env")
+	envFile, err := inputPipe(shellEnvScript(privateDir(open.GetCellId()) + "/env"))
+	if err != nil {
+		a.log.Warn("opening a shell failed", "cell", open.GetCellId(), "error", err)
+		_ = stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_StartError{StartError: &runnerv1.ShellStartError{Message: "The shell didn't start."}}})
+		return
+	}
+	defer envFile.Close()
+	cmd := exec.Command("jexec", "-U", "svc", jailName(open.GetCellId(), gen), "/bin/sh", "-c", jailEnvPrelude+"cd "+shellQuote(dir)+" && exec "+shellQuote(program))
+	cmd.Env = jailExecEnv
+	cmd.ExtraFiles = []*os.File{envFile}
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
 		a.log.Warn("opening a shell failed", "cell", open.GetCellId(), "error", err)
@@ -85,8 +94,6 @@ func (a *Agent) bridgeGRPCShell(ctx context.Context, open *runnerv1.OpenShell, s
 	a.log.Info("shell open", "cell", open.GetCellId())
 	defer a.log.Info("shell closed", "cell", open.GetCellId())
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	go func() {
 		buf := make([]byte, 32*1024)
 		for {
@@ -94,12 +101,10 @@ func (a *Agent) bridgeGRPCShell(ctx context.Context, open *runnerv1.OpenShell, s
 			if n > 0 {
 				chunk := append([]byte(nil), buf[:n]...)
 				if stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_Stdout{Stdout: &runnerv1.ShellStdout{Data: chunk}}}) != nil {
-					cancel()
 					return
 				}
 			}
 			if err != nil {
-				cancel()
 				return
 			}
 		}

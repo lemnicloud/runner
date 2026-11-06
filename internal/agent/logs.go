@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,7 +74,15 @@ type cellLogSocket struct {
 	done chan struct{}
 }
 
-// logCapture owns every per-cell syslog socket and the single bounded VictoriaLogs queue.
+// accountLogs is one tenant's lines waiting to be sent.
+type accountLogs struct {
+	lines []queuedLog
+	bytes int
+}
+
+// logCapture owns every per-cell syslog socket and the bounded VictoriaLogs queue. The queue
+// is shared but fair: when it's full the tenant holding the most loses its oldest line, and
+// batches take turns between tenants, so a noisy cell can't crowd out anyone else's logs.
 // Socket readers only copy into memory; a slow or unavailable log server cannot block a jail.
 type logCapture struct {
 	ctx    context.Context
@@ -86,7 +95,9 @@ type logCapture struct {
 	baseURL  string
 
 	queueMu     sync.Mutex
-	queue       []queuedLog
+	accounts    map[int]*accountLogs
+	turns       []int // accounts with lines waiting, the next to send first
+	queueLines  int
 	queueBytes  int
 	wake        chan struct{}
 	reconfigure chan struct{}
@@ -120,6 +131,7 @@ func newLogCapture(ctx context.Context, log *slog.Logger) *logCapture {
 		wake:        make(chan struct{}, 1),
 		reconfigure: make(chan struct{}, 1),
 		sockets:     map[string]*cellLogSocket{},
+		accounts:    map[int]*accountLogs{},
 	}
 	go l.uploadLoop()
 	go func() {
@@ -142,9 +154,8 @@ func (l *logCapture) configure(base string) {
 	l.configMu.Unlock()
 	if changed && base == "" {
 		l.queueMu.Lock()
-		n := len(l.queue)
-		l.queue = nil
-		l.queueBytes = 0
+		n := l.queueLines
+		l.accounts, l.turns, l.queueLines, l.queueBytes = map[int]*accountLogs{}, nil, 0, 0
 		l.queueEntries.Store(0)
 		l.queueSize.Store(0)
 		l.queueMu.Unlock()
@@ -285,24 +296,28 @@ func (l *logCapture) enqueueLine(line []byte, account int, allowZero bool) {
 		l.queueMu.Unlock()
 		return
 	}
-	for len(l.queue) > 0 && (len(l.queue) >= maxLogQueueEntries || l.queueBytes+q.size > maxLogQueueBytes) {
-		l.queueBytes -= l.queue[0].size
-		l.queue[0].line = nil
-		l.queue = l.queue[1:]
-		l.dropped.Add(1)
-	}
 	if q.size > maxLogQueueBytes {
 		l.dropped.Add(1)
-		l.queueEntries.Store(int64(len(l.queue)))
-		l.queueSize.Store(int64(l.queueBytes))
 		l.queueMu.Unlock()
 		return
 	}
-	l.queue = append(l.queue, q)
+	for l.queueLines > 0 && (l.queueLines >= maxLogQueueEntries || l.queueBytes+q.size > maxLogQueueBytes) {
+		l.dropFromLargest()
+		l.dropped.Add(1)
+	}
+	logs := l.accounts[account]
+	if logs == nil {
+		logs = &accountLogs{}
+		l.accounts[account] = logs
+		l.turns = append(l.turns, account)
+	}
+	logs.lines = append(logs.lines, q)
+	logs.bytes += q.size
+	l.queueLines++
 	l.queueBytes += q.size
-	l.queueEntries.Store(int64(len(l.queue)))
+	l.queueEntries.Store(int64(l.queueLines))
 	l.queueSize.Store(int64(l.queueBytes))
-	fullBatch := len(l.queue) >= maxLogBatchEntries || l.queueBytes >= maxLogBatchBytes
+	fullBatch := l.queueLines >= maxLogBatchEntries || l.queueBytes >= maxLogBatchBytes
 	l.queueMu.Unlock()
 	if fullBatch {
 		select {
@@ -312,33 +327,61 @@ func (l *logCapture) enqueueLine(line []byte, account int, allowZero bool) {
 	}
 }
 
-// takeBatch returns one tenant's lines, the run at the front of the queue. VictoriaLogs
-// takes a single AccountID per request, so a batch never mixes namespaces.
+// dropFromLargest removes the oldest line of the tenant holding the most bytes.
+func (l *logCapture) dropFromLargest() {
+	largest := -1
+	for _, account := range l.turns {
+		if largest < 0 || l.accounts[account].bytes > l.accounts[largest].bytes {
+			largest = account
+		}
+	}
+	logs := l.accounts[largest]
+	l.queueLines--
+	l.queueBytes -= logs.lines[0].size
+	logs.bytes -= logs.lines[0].size
+	logs.lines[0] = queuedLog{}
+	logs.lines = logs.lines[1:]
+	if len(logs.lines) == 0 {
+		l.removeAccount(largest)
+	}
+}
+
+func (l *logCapture) removeAccount(account int) {
+	delete(l.accounts, account)
+	l.turns = slices.DeleteFunc(l.turns, func(a int) bool { return a == account })
+}
+
+// takeBatch returns the lines of the tenant whose turn it is, which then goes to the back.
+// VictoriaLogs takes a single AccountID per request, so a batch never mixes namespaces.
 func (l *logCapture) takeBatch() (int, []queuedLog) {
 	l.queueMu.Lock()
 	defer l.queueMu.Unlock()
-	if len(l.queue) == 0 {
+	if len(l.turns) == 0 {
 		return 0, nil
 	}
-	account := l.queue[0].account
+	account := l.turns[0]
+	logs := l.accounts[account]
 	n, size := 0, 0
-	for n < len(l.queue) && n < maxLogBatchEntries && l.queue[n].account == account {
-		if n > 0 && size+l.queue[n].size > maxLogBatchBytes {
+	for n < len(logs.lines) && n < maxLogBatchEntries {
+		if n > 0 && size+logs.lines[n].size > maxLogBatchBytes {
 			break
 		}
-		size += l.queue[n].size
+		size += logs.lines[n].size
 		n++
 	}
-	batch := append([]queuedLog(nil), l.queue[:n]...)
-	copy(l.queue, l.queue[n:])
-	for i := len(l.queue) - n; i < len(l.queue); i++ {
-		if i >= 0 {
-			l.queue[i] = queuedLog{}
-		}
+	batch := slices.Clone(logs.lines[:n])
+	clear(logs.lines[:n])
+	logs.lines = logs.lines[n:]
+	logs.bytes -= size
+	l.turns = l.turns[1:]
+	if len(logs.lines) == 0 {
+		delete(l.accounts, account)
+	} else {
+		l.turns = append(l.turns, account)
 	}
-	l.queue = l.queue[:len(l.queue)-n]
+	l.queueLines -= n
 	l.queueBytes -= size
-	l.queueEntries.Store(int64(len(l.queue)))
+	l.queueEntries.Store(int64(l.queueLines))
 	l.queueSize.Store(int64(l.queueBytes))
 	return account, batch
 }

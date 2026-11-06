@@ -40,7 +40,7 @@ func (a *Agent) runGRPC(ctx context.Context) error {
 
 func (a *Agent) ensureRegisteredGRPC(ctx context.Context) error {
 	if b, err := os.ReadFile(a.cfg.CredentialsFile); err == nil {
-		return json.Unmarshal(b, &a.client.creds)
+		return json.Unmarshal(b, &a.creds)
 	}
 	if a.cfg.JoinToken == "" {
 		return errors.New("no credentials yet and no join_token in the config")
@@ -61,12 +61,12 @@ func (a *Agent) ensureRegisteredGRPC(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("registering: %w", err)
 	}
-	a.client.creds = credentials{Name: res.GetName(), Secret: res.GetSecret()}
+	a.creds = credentials{Name: res.GetName(), Secret: res.GetSecret()}
 	a.runnerID = res.GetRunnerId()
 	if err := os.MkdirAll(filepath.Dir(a.cfg.CredentialsFile), 0o700); err != nil {
 		return err
 	}
-	b, _ := json.Marshal(a.client.creds)
+	b, _ := json.Marshal(a.creds)
 	if err := os.WriteFile(a.cfg.CredentialsFile, b, 0o600); err != nil {
 		return err
 	}
@@ -335,7 +335,7 @@ func (a *Agent) ensureToken(ctx context.Context) error {
 	}
 	defer conn.Close()
 	res, err := runnerv1.NewRunnerClient(conn).Authenticate(ctx, &runnerv1.AuthenticateRequest{
-		Name: a.client.creds.Name, Secret: a.client.creds.Secret,
+		Name: a.creds.Name, Secret: a.creds.Secret,
 	})
 	if err != nil {
 		return err

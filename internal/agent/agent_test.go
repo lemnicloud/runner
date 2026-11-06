@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"angelcloud/backend/api"
 )
@@ -43,11 +45,79 @@ func TestShellQuote(t *testing.T) {
 	if got := shellQuote(`it's`); got != `'it'\''s'` {
 		t.Errorf("got %s", got)
 	}
-	if got, ok := unshellQuote(shellQuote(`it's`)); !ok || got != `it's` {
-		t.Errorf("unquote = %q %v", got, ok)
+}
+
+// The script on fd 3 reaches the command, multi-line values included, and the shell closes it.
+func TestJailEnvPrelude(t *testing.T) {
+	envFile, err := inputPipe(envScript(map[string]string{"KEY": "line one\nit's two", "bad name": "x", "OTHER": "2"}))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got, ok := unshellQuote(shellQuote("")); !ok || got != "" {
-		t.Errorf("unquote empty = %q %v", got, ok)
+	defer envFile.Close()
+	cmd := exec.Command("/bin/sh", "-c", jailEnvPrelude+`printf '%s|%s|%s' "$KEY" "$OTHER" "$(ls /dev/fd/3 2>/dev/null)"`)
+	cmd.Env = jailExecEnv
+	cmd.ExtraFiles = []*os.File{envFile}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "line one\nit's two|2|"; string(out) != want {
+		t.Errorf("got %q, want %q", out, want)
+	}
+	if strings.Contains(strings.Join(cmd.Env, " "), "KEY") {
+		t.Error("the variables reached the host process")
+	}
+}
+
+// A deadline ends the command and everything it started, even one holding the output open.
+func TestRunContextKillsChildren(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := runContext(ctx, "/bin/sh", "-c", "sleep 30 & wait")
+	if err == nil {
+		t.Fatal("no error at the deadline")
+	}
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("took %s", took)
+	}
+}
+
+func TestShellEnvScript(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "env")
+	if err := os.WriteFile(path, []byte(envScript(map[string]string{"PEM": "a\nb"})), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if got := shellEnvScript(path); !strings.Contains(got, "export PEM='a\nb'\n") || !strings.HasSuffix(got, "export TERM=xterm-256color\n") {
+		t.Errorf("script = %q", got)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	if got := shellEnvScript(link); strings.Contains(got, "PEM") {
+		t.Errorf("followed a symlink: %q", got)
+	}
+}
+
+func TestWriteNewFileReplacesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("host file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "env")
+	if err := os.Symlink(victim, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeNewFile(path, "new", 0o600, -1); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "host file" {
+		t.Errorf("wrote through the symlink: %q", b)
+	}
+	if b, _ := os.ReadFile(path); string(b) != "new" {
+		t.Errorf("file = %q", b)
 	}
 }
 
@@ -163,8 +233,8 @@ func TestBuildHelpers(t *testing.T) {
 	if got != "hello world!\ntail" {
 		t.Errorf("log = %q", got)
 	}
-	env := strings.Join(buildEnv(map[string]string{"HOME": "/tmp", "NODE_ENV": "production"}), " ")
-	if !strings.Contains(env, "HOME=/home/svc") || !strings.Contains(env, "NODE_ENV=production") || strings.Contains(env, "HOME=/tmp") {
+	env := envScript(accountEnv(map[string]string{"HOME": "/tmp", "NODE_ENV": "production"}))
+	if !strings.Contains(env, "HOME='/home/svc'") || !strings.Contains(env, "NODE_ENV='production'") || strings.Contains(env, "/tmp") {
 		t.Errorf("build env = %s", env)
 	}
 	if msg := buildMessage(errBuildTimeout); !strings.Contains(msg, "30 minutes") {

@@ -16,12 +16,13 @@ import (
 
 func testLogCapture() *logCapture {
 	return &logCapture{
-		ctx:     context.Background(),
-		log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		client:  http.DefaultClient,
-		boot:    "boot",
-		wake:    make(chan struct{}, 1),
-		sockets: map[string]*cellLogSocket{},
+		ctx:      context.Background(),
+		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		client:   http.DefaultClient,
+		boot:     "boot",
+		accounts: map[int]*accountLogs{},
+		wake:     make(chan struct{}, 1),
+		sockets:  map[string]*cellLogSocket{},
 	}
 }
 
@@ -50,11 +51,11 @@ func TestLogRecordUsesTrustedMetadataAndTruncates(t *testing.T) {
 	l.configure("http://logs")
 	meta := cellLogMetadata{NamespaceID: "ns", ServiceID: "service", ServiceName: "web", ReleaseID: "release", CellID: "cell", Slot: 2, RunnerID: "runner", AccountID: 1}
 	l.accept([]byte(`<134>1 2026-01-01T00:00:00Z fake fake fake fake - - `+strings.Repeat("x", maxLogMessageBytes+10)), meta, time.Unix(10, 20))
-	if len(l.queue) != 1 {
-		t.Fatalf("queue length = %d", len(l.queue))
+	if len(queuedLogs(l)) != 1 {
+		t.Fatalf("queue length = %d", len(queuedLogs(l)))
 	}
 	var got logRecord
-	if err := json.Unmarshal(l.queue[0].line, &got); err != nil {
+	if err := json.Unmarshal(queuedLogs(l)[0].line, &got); err != nil {
 		t.Fatal(err)
 	}
 	if got.NamespaceID != "ns" || got.ServiceID != "service" || got.CellID != "cell" || got.RunnerID != "runner" || got.Source != "app" {
@@ -68,7 +69,7 @@ func TestLogRecordUsesTrustedMetadataAndTruncates(t *testing.T) {
 	}
 	l.accept([]byte("second"), meta, time.Now())
 	var second logRecord
-	_ = json.Unmarshal(l.queue[1].line, &second)
+	_ = json.Unmarshal(queuedLogs(l)[1].line, &second)
 	if second.LogID == got.LogID {
 		t.Fatal("log ids are not unique")
 	}
@@ -81,7 +82,7 @@ func TestTruncationCutsOnlyASplitCharacter(t *testing.T) {
 	message := "\xffok" + strings.Repeat("x", maxLogMessageBytes-4) + "€tail"
 	l.accept([]byte(message), cellLogMetadata{AccountID: 1}, time.Now())
 	var got logRecord
-	if err := json.Unmarshal(l.queue[0].line, &got); err != nil {
+	if err := json.Unmarshal(queuedLogs(l)[0].line, &got); err != nil {
 		t.Fatal(err)
 	}
 	if !got.Truncated || !strings.HasPrefix(got.Message, "\ufffdok") || strings.Count(got.Message, "x") != maxLogMessageBytes-4 || strings.Contains(got.Message, "€") {
@@ -96,10 +97,10 @@ func TestLogQueueDropsOldestAndBatches(t *testing.T) {
 	for i := 0; i < maxLogQueueEntries; i++ {
 		l.enqueue([]byte(`{"n":1}`), 1)
 	}
-	if len(l.queue) != maxLogQueueEntries || l.dropped.Load() != 1 {
-		t.Fatalf("queue=%d dropped=%d", len(l.queue), l.dropped.Load())
+	if len(queuedLogs(l)) != maxLogQueueEntries || l.dropped.Load() != 1 {
+		t.Fatalf("queue=%d dropped=%d", len(queuedLogs(l)), l.dropped.Load())
 	}
-	if strings.Contains(string(l.queue[0].line), "oldest") {
+	if strings.Contains(string(queuedLogs(l)[0].line), "oldest") {
 		t.Fatal("queue did not drop its oldest entry")
 	}
 	_, batch := l.takeBatch()
@@ -109,8 +110,7 @@ func TestLogQueueDropsOldestAndBatches(t *testing.T) {
 	if l.queueEntries.Load() != maxLogQueueEntries-maxLogBatchEntries {
 		t.Fatalf("queue metric = %d", l.queueEntries.Load())
 	}
-	l.queue = nil
-	l.queueBytes = 0
+	l.accounts, l.turns, l.queueLines, l.queueBytes = map[int]*accountLogs{}, nil, 0, 0
 	l.enqueue([]byte(strings.Repeat("a", 300<<10)), 1)
 	l.enqueue([]byte(strings.Repeat("b", 300<<10)), 1)
 	if _, batch = l.takeBatch(); len(batch) != 1 {
@@ -125,15 +125,14 @@ func TestTakeBatchKeepsOneTenant(t *testing.T) {
 	l.enqueue([]byte("b1"), 8)
 	l.enqueue([]byte("a2"), 7)
 	account, batch := l.takeBatch()
-	if account != 7 || len(batch) != 1 || string(batch[0].line) != "a1" {
+	if account != 7 || len(batch) != 2 || string(batch[0].line) != "a1" || string(batch[1].line) != "a2" {
 		t.Fatalf("first batch = %d %+v", account, batch)
 	}
 	account, batch = l.takeBatch()
 	if account != 8 || len(batch) != 1 || string(batch[0].line) != "b1" {
 		t.Fatalf("second batch = %d %+v", account, batch)
 	}
-	account, batch = l.takeBatch()
-	if account != 7 || len(batch) != 1 || string(batch[0].line) != "a2" {
+	if account, batch = l.takeBatch(); len(batch) != 0 {
 		t.Fatalf("third batch = %d %+v", account, batch)
 	}
 }
@@ -142,23 +141,23 @@ func TestBuildLogUsesTenantZeroOnlyWhenAsked(t *testing.T) {
 	l := testLogCapture()
 	l.configure("http://logs")
 	l.writeText(buildLogMeta{AllowZero: true, RuntimeID: "rt", RuntimeVersionID: "rv", RunnerID: "runner"}, "pkg install\n")
-	if len(l.queue) != 1 || l.queue[0].account != 0 {
-		t.Fatalf("runtime build log account = %+v", l.queue)
+	if len(queuedLogs(l)) != 1 || queuedLogs(l)[0].account != 0 {
+		t.Fatalf("runtime build log account = %+v", queuedLogs(l))
 	}
 	var got buildLogRecord
-	if err := json.Unmarshal(l.queue[0].line, &got); err != nil {
+	if err := json.Unmarshal(queuedLogs(l)[0].line, &got); err != nil {
 		t.Fatal(err)
 	}
 	if got.Source != "build" || got.Message != "pkg install" || got.RuntimeVersionID != "rv" || got.ServiceID != "" {
 		t.Fatalf("record = %+v", got)
 	}
 	l.writeText(buildLogMeta{AccountID: 4, ServiceID: "svc", ReleaseID: "rel", RunnerID: "runner"}, "npm ci")
-	if len(l.queue) != 2 || l.queue[1].account != 4 {
-		t.Fatalf("release build log = %+v", l.queue)
+	if len(queuedLogs(l)) != 2 || queuedLogs(l)[1].account != 4 {
+		t.Fatalf("release build log = %+v", queuedLogs(l))
 	}
 	l.enqueue([]byte("x"), 0)
-	if len(l.queue) != 2 || l.disabledDrops.Load() != 1 {
-		t.Fatalf("cell log entered tenant 0: queue=%d drops=%d", len(l.queue), l.disabledDrops.Load())
+	if len(queuedLogs(l)) != 2 || l.disabledDrops.Load() != 1 {
+		t.Fatalf("cell log entered tenant 0: queue=%d drops=%d", len(queuedLogs(l)), l.disabledDrops.Load())
 	}
 }
 
@@ -184,7 +183,7 @@ func TestRunStreamQueuesBeforeExit(t *testing.T) {
 	var rec buildLogRecord
 	for time.Now().Before(deadline) {
 		l.queueMu.Lock()
-		for _, q := range l.queue {
+		for _, q := range queuedLogs(l) {
 			var row buildLogRecord
 			if json.Unmarshal(q.line, &row) == nil && row.Message == "ready" {
 				rec = row
@@ -220,11 +219,11 @@ func TestRunCaptureReturnsTextAndQueuesIt(t *testing.T) {
 	if err != nil || strings.TrimSpace(out) != "hello" {
 		t.Fatalf("out=%q err=%v", out, err)
 	}
-	if len(l.queue) != 3 {
-		t.Fatalf("expected command start/output/completion, got %d records", len(l.queue))
+	if len(queuedLogs(l)) != 3 {
+		t.Fatalf("expected command start/output/completion, got %d records", len(queuedLogs(l)))
 	}
 	var messages []string
-	for _, queued := range l.queue {
+	for _, queued := range queuedLogs(l) {
 		var rec buildLogRecord
 		if err := json.Unmarshal(queued.line, &rec); err != nil {
 			t.Fatal(err)
@@ -244,22 +243,22 @@ func TestEnqueueWithoutTenantDrops(t *testing.T) {
 	l := testLogCapture()
 	l.configure("http://logs")
 	l.enqueue([]byte(`{"_msg":"x"}`), 0)
-	if len(l.queue) != 0 || l.disabledDrops.Load() != 1 {
-		t.Fatalf("queue=%d drops=%d", len(l.queue), l.disabledDrops.Load())
+	if len(queuedLogs(l)) != 0 || l.disabledDrops.Load() != 1 {
+		t.Fatalf("queue=%d drops=%d", len(queuedLogs(l)), l.disabledDrops.Load())
 	}
 }
 
 func TestLoggingDisabledDropsImmediately(t *testing.T) {
 	l := testLogCapture()
 	l.enqueue([]byte(`{"message":"one"}`), 1)
-	if len(l.queue) != 0 || l.disabledDrops.Load() != 1 {
-		t.Fatalf("queue=%d disabled drops=%d", len(l.queue), l.disabledDrops.Load())
+	if len(queuedLogs(l)) != 0 || l.disabledDrops.Load() != 1 {
+		t.Fatalf("queue=%d disabled drops=%d", len(queuedLogs(l)), l.disabledDrops.Load())
 	}
 	l.configure("http://logs")
 	l.enqueue([]byte(`{"message":"two"}`), 1)
 	l.configure("")
-	if len(l.queue) != 0 || l.disabledDrops.Load() != 2 {
-		t.Fatalf("disable did not drain queue: queue=%d drops=%d", len(l.queue), l.disabledDrops.Load())
+	if len(queuedLogs(l)) != 0 || l.disabledDrops.Load() != 2 {
+		t.Fatalf("disable did not drain queue: queue=%d drops=%d", len(queuedLogs(l)), l.disabledDrops.Load())
 	}
 }
 
@@ -406,5 +405,35 @@ func TestDisablingDropsFailedBatchImmediately(t *testing.T) {
 	}
 	if l.disabledDrops.Load() != 1 {
 		t.Fatal("failed in-flight batch was not discarded when logging was disabled")
+	}
+}
+
+// queuedLogs is the queue's lines, tenant by tenant.
+func queuedLogs(l *logCapture) []queuedLog {
+	var out []queuedLog
+	for _, account := range l.turns {
+		out = append(out, l.accounts[account].lines...)
+	}
+	return out
+}
+
+// A flood from one tenant costs that tenant its lines, not anyone else's, and tenants take turns.
+func TestLogQueueIsFairBetweenTenants(t *testing.T) {
+	l := testLogCapture()
+	l.configure("http://logs")
+	l.enqueue([]byte("quiet"), 2)
+	for i := 0; i < maxLogQueueEntries+100; i++ {
+		l.enqueue([]byte("noisy"), 1)
+	}
+	if l.dropped.Load() == 0 || l.queueLines != maxLogQueueEntries {
+		t.Fatalf("dropped=%d lines=%d", l.dropped.Load(), l.queueLines)
+	}
+	if got := len(l.accounts[2].lines); got != 1 {
+		t.Fatalf("the quiet tenant holds %d lines", got)
+	}
+	first, _ := l.takeBatch()
+	second, _ := l.takeBatch()
+	if first == second {
+		t.Fatalf("tenants didn't take turns: %d then %d", first, second)
 	}
 }

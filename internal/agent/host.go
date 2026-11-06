@@ -2,9 +2,16 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
+	"regexp"
+	"sort"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // run executes a host command and returns its combined output; failures include the output.
@@ -24,6 +31,75 @@ func runInput(stdin, name string, args ...string) (string, error) {
 		return out.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(out.String()))
 	}
 	return out.String(), nil
+}
+
+// runContext is run with a deadline: the command and what it started (git's HTTP helper, for
+// one) are killed when ctx ends.
+func runContext(ctx context.Context, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return out.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(out.String()))
+	}
+	return out.String(), nil
+}
+
+// A service's environment must never reach a process on the host: jexec is a dynamically
+// linked program running as root, so LD_PRELOAD and the like would load tenant code there.
+// jexec gets jailExecEnv, and the variables arrive on fd 3, read by a shell already inside
+// the jail as svc. They stay off the command line, which other users on the host can see.
+var jailExecEnv = []string{"PATH=/sbin:/bin:/usr/sbin:/usr/bin"}
+
+// jailEnvPrelude starts a jailed shell command: it applies the script on fd 3 and closes it.
+const jailEnvPrelude = `eval "$(/bin/cat <&3)"; exec 3<&-; `
+
+var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// accountEnv is a service's environment, with the svc account's variables winning.
+func accountEnv(env map[string]string) map[string]string {
+	merged := map[string]string{}
+	for k, v := range env {
+		merged[k] = v
+	}
+	for k, v := range map[string]string{"HOME": "/home/svc", "USER": "svc", "LOGNAME": "svc", "SHELL": "/bin/sh", "PATH": "/usr/local/bin:/usr/bin:/bin"} {
+		merged[k] = v
+	}
+	return merged
+}
+
+// envScript is env as /bin/sh exports. A name that isn't a variable name is left out.
+func envScript(env map[string]string) string {
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		if envKeyRe.MatchString(k) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(env[k]))
+	}
+	return b.String()
+}
+
+// inputPipe returns the read end of a pipe that delivers s, for cmd.ExtraFiles. The caller
+// closes it once the command has started.
+func inputPipe(s string) (*os.File, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		_, _ = io.WriteString(w, s)
+		_ = w.Close()
+	}()
+	return r, nil
 }
 
 func zfsExists(dataset string) bool {

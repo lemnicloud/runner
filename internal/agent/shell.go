@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"io"
 	"os"
 	"strings"
+	"syscall"
 )
 
 // shellProgram is the runtime's shell. Anything that is not a plain absolute path is refused.
@@ -21,53 +23,17 @@ func shellProgram(path string) string {
 	return path
 }
 
-func shellEnv(path string) []string {
-	b, err := os.ReadFile(path)
-	env := map[string]string{}
-	if err == nil {
-		for _, line := range strings.Split(string(b), "\n") {
-			line = strings.TrimPrefix(line, "export ")
-			k, v, ok := strings.Cut(line, "=")
-			if !ok || k == "" {
-				continue
-			}
-			if u, ok := unshellQuote(v); ok {
-				env[k] = u
+// shellEnvScript is what a console shell applies inside the jail: the cell's env file, or the
+// account's variables when it can't be read. Its contents are only ever run as svc in the jail.
+func shellEnvScript(path string) string {
+	script := envScript(accountEnv(nil))
+	if f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0); err == nil {
+		defer f.Close()
+		if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() {
+			if b, err := io.ReadAll(f); err == nil && len(b) > 0 {
+				script = string(b)
 			}
 		}
 	}
-	if len(env) == 0 {
-		env["HOME"] = "/home/svc"
-		env["USER"] = "svc"
-		env["LOGNAME"] = "svc"
-		env["SHELL"] = "/bin/sh"
-		env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
-	}
-	env["TERM"] = "xterm-256color"
-	out := make([]string, 0, len(env))
-	for k, v := range env {
-		out = append(out, k+"="+v)
-	}
-	return out
-}
-
-// unshellQuote reverses shellQuote.
-func unshellQuote(s string) (string, bool) {
-	if len(s) < 2 || s[0] != '\'' {
-		return "", false
-	}
-	var b strings.Builder
-	for i := 1; i < len(s); i++ {
-		if s[i] != '\'' {
-			b.WriteByte(s[i])
-			continue
-		}
-		if strings.HasPrefix(s[i:], `'\''`) {
-			b.WriteByte('\'')
-			i += 3
-			continue
-		}
-		return b.String(), i == len(s)-1
-	}
-	return "", false
+	return script + "export TERM=xterm-256color\n"
 }

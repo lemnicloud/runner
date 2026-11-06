@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -193,13 +192,17 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 		return err
 	}
 
-	// The environment goes through the process environment, never the command line: other
-	// users on the host can see command lines.
+	envFile, err := inputPipe(envScript(accountEnv(rel.BuildEnv)))
+	if err != nil {
+		return err
+	}
+	defer envFile.Close()
 	ctx, cancel := context.WithTimeout(ctx, buildTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "jexec", "-U", "svc", name, "/bin/sh", "-c",
-		`cd "$1" && exec /bin/sh -e /var/angel-build/build.sh`, "build", "/srv/"+strings.TrimPrefix(rel.RootDir, "/"))
-	cmd.Env = buildEnv(rel.BuildEnv)
+		jailEnvPrelude+`cd "$1" && exec /bin/sh -e /var/angel-build/build.sh`, "build", "/srv/"+strings.TrimPrefix(rel.RootDir, "/"))
+	cmd.Env = jailExecEnv
+	cmd.ExtraFiles = []*os.File{envFile}
 	out := &lineLog{emit: func(chunk string) {
 		if a.logs != nil {
 			a.logs.writeText(meta, chunk)
@@ -252,21 +255,4 @@ func buildMessage(err error) string {
 		return fmt.Sprintf("The build failed with exit status %d. See the build log.", exit.ExitCode())
 	}
 	return "The build couldn't be started. If this keeps happening, contact your administrator."
-}
-
-// buildEnv is a build's environment: the service's, with the svc account's variables winning.
-func buildEnv(env map[string]string) []string {
-	merged := map[string]string{}
-	for k, v := range env {
-		merged[k] = v
-	}
-	for k, v := range map[string]string{"HOME": "/home/svc", "USER": "svc", "LOGNAME": "svc", "SHELL": "/bin/sh", "PATH": "/usr/local/bin:/usr/bin:/bin"} {
-		merged[k] = v
-	}
-	out := make([]string, 0, len(merged))
-	for k, v := range merged {
-		out = append(out, k+"="+v)
-	}
-	sort.Strings(out)
-	return out
 }

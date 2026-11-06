@@ -22,9 +22,10 @@ const (
 )
 
 type Agent struct {
-	cfg    *Config
-	log    *slog.Logger
-	client *client
+	cfg *Config
+	log *slog.Logger
+	// The credentials registration returned.
+	creds credentials
 
 	mu       sync.Mutex // serializes reconciles
 	snap     *api.WatchResponse
@@ -36,8 +37,10 @@ type Agent struct {
 	fileLocks       sync.Map
 	uploadLocks     sync.Map
 	reportedVolumes map[string]api.VolumeStatus
-	// Builds running in this process: release → service.
+	// Checkouts and builds running in this process: release → service.
 	building map[string]string
+	// Limits checkouts running at once.
+	checkoutSlots chan struct{}
 	// What /metrics reports on, as of the last reconcile.
 	metricsTargets atomic.Pointer[metricsTargets]
 	// Object set IDs of the datasets /metrics reads IO from, by dataset. Reconcile only.
@@ -63,7 +66,7 @@ type Agent struct {
 }
 
 func New(cfg *Config, log *slog.Logger) *Agent {
-	return &Agent{cfg: cfg, log: log, client: newClient(), reported: map[string]api.CellStatus{}, done: map[string]bool{}, reportedVolumes: map[string]api.VolumeStatus{}, building: map[string]string{}}
+	return &Agent{cfg: cfg, log: log, reported: map[string]api.CellStatus{}, done: map[string]bool{}, reportedVolumes: map[string]api.VolumeStatus{}, building: map[string]string{}, checkoutSlots: make(chan struct{}, checkoutSlots)}
 }
 
 func (a *Agent) Run(ctx context.Context) error {
@@ -111,7 +114,6 @@ func (a *Agent) reconcile(ctx context.Context, snap *api.WatchResponse) {
 	a.reconcileDrops(ctx, snap)
 	a.reconcileVolumes(ctx, snap) // before cells, which mount them
 	a.reconcileCells(ctx, snap)
-	a.retireLegacyRepos(snap)
 	a.measureRepoUsage(snap)
 	a.saveMetricsTargets(snap)
 

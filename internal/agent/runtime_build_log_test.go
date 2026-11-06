@@ -12,7 +12,7 @@ import (
 func runtimeLogMessages(t *testing.T, l *logCapture) string {
 	t.Helper()
 	var lines []string
-	for _, q := range l.queue {
+	for _, q := range queuedLogs(l) {
 		var row buildLogRecord
 		if e := json.Unmarshal(q.line, &row); e != nil {
 			t.Fatal(e)

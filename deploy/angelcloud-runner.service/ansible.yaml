@@ -392,6 +392,7 @@
           block log on angel
           block in quick log on angel from urpf-failed
           pass in quick on angel proto { udp tcp } to {{ acr_resolver }} port 53
+          block in quick log on angel to ($ext_if)
           block in quick log on angel to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 }
           anchor "angel/*"
           # Cell-to-cell traffic inside a network crosses bridges in group "angelnet".

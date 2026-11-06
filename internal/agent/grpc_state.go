@@ -10,7 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const snapshotPartMax = 32
+const snapshotPartMax = 256
 
 // snapshotFromProto converts one complete snapshot. Unknown states and an empty
 // identity are rejected so the runner keeps the last valid snapshot.
@@ -130,7 +130,7 @@ func cellFromProto(cell *runnerv1.Cell) (api.Cell, error) {
 		NamespaceID: cell.GetNamespaceId(), LogAccountID: int(cell.GetLogAccountId()), Slot: int(cell.GetSlot()),
 		DesiredState: desired, ReleaseID: cell.GetReleaseId(), TreeID: cell.GetTreeId(), CommitSHA: cell.GetCommitSha(),
 		RuntimeVersion: cell.GetRuntimeVersionId(), RootDir: cell.GetRootDir(), Entrypoint: cell.GetEntrypoint(),
-		Port: int(cell.GetPort()), HealthPath: cell.GetHealthPath(),
+		Port:            int(cell.GetPort()),
 		PlacedResources: append(json.RawMessage(nil), cell.GetPlacedResourcesJson()...),
 		Application:     cell.GetApplication(), Env: copyStrings(cell.GetEnv()),
 	}

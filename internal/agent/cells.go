@@ -8,8 +8,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"angelcloud/backend/api"
@@ -17,7 +17,8 @@ import (
 
 // Host paths for one cell. The private dir is on tmpfs (/var/run/angel), so environment
 // variables, which include secrets, never touch ZFS. It is mounted at /var/run inside the
-// jail; regular files remain readable by root only, while the directory is searchable by svc.
+// jail. The directory is root-owned and searchable by svc. Its files are root-only, except
+// the env file, which svc alone can read: the workload loads it after dropping privileges.
 // It also contains the runner-owned syslog socket exposed as /var/run/log in the jail.
 func privateDir(id string) string           { return "/var/run/angel/" + id }
 func (a *Agent) confPath(id string) string  { return filepath.Join(a.cfg.JailConfDir, id+".conf") }
@@ -60,6 +61,9 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 	}
 	a.reconcileDNS(snap)
 
+	// Start what isn't running, one at a time, then check health all at once: a cell that
+	// doesn't answer waits out its timeout alone, not in front of every other tenant's cells.
+	var checks []*cellCheck
 	for _, cell := range snap.Cells {
 		if cell.DesiredState != "running" {
 			continue
@@ -84,20 +88,15 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 		}
 		lc := a.state.Cells[cell.ID]
 		_, jailIP := addresses(snap.Runner.JailSubnet, lc.Index)
-		status := api.CellStatus{ActualState: "starting", IP: jailIP}
-		// A web cell is ready once it accepts connections on its port; a just-started one
-		// usually does within moments, so wait briefly rather than until the next pass.
-		// A worker has no port: it's ready once its process has stayed up for a few seconds.
-		ready := false
-		if cell.Port > 0 {
-			ready = waitHealthy(jailIP, cell.Port, 5*time.Second)
-		} else {
-			ready = a.processUp(cell.ID, lc, 3*time.Second)
-		}
-		if ready {
+		checks = append(checks, &cellCheck{cell: cell, local: lc, ip: jailIP})
+	}
+	a.runCellChecks(checks)
+	for _, c := range checks {
+		status := api.CellStatus{ActualState: "starting", IP: c.ip}
+		if c.ready {
 			status.ActualState, status.Ready = "running", true
 		}
-		a.reportCell(ctx, cell.ID, status)
+		a.reportCell(ctx, c.cell.ID, status)
 	}
 
 	// Any cell here that isn't wanted any more (stopped, deleted or moved) is removed.
@@ -118,6 +117,38 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 		}
 	}
 	a.collectBridges()
+}
+
+// cellCheckSlots limits how many cells are checked at once.
+const cellCheckSlots = 32
+
+type cellCheck struct {
+	cell  api.Cell
+	local *localCell
+	ip    string
+	ready bool
+}
+
+// runCellChecks fills in each check. A web cell is ready once it accepts connections on its
+// port; a just-started one usually does within moments, so wait briefly rather than until the
+// next pass. A worker has no port: it's ready once its process has stayed up for a few seconds.
+func (a *Agent) runCellChecks(checks []*cellCheck) {
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, cellCheckSlots)
+	for _, c := range checks {
+		wg.Add(1)
+		slots <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			if c.cell.Port > 0 {
+				c.ready = waitHealthy(c.ip, c.cell.Port, 5*time.Second)
+			} else {
+				c.ready = a.processUp(c.cell.ID, c.local, 3*time.Second)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func (a *Agent) reportStopped(ctx context.Context, snap *api.WatchResponse, id string) {
@@ -141,7 +172,7 @@ func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtim
 		a.state.Cells[cell.ID] = lc
 	}
 	// Searchable by the service user, so libc can reach /var/run/log. The directory remains
-	// root-owned and its environment and scripts remain 0600.
+	// root-owned, so nothing in the jail can replace the files in it.
 	if err := os.MkdirAll(privateDir(cell.ID), 0o711); err != nil {
 		return err
 	}
@@ -204,8 +235,7 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 	if err := os.MkdirAll(filepath.Dir(a.confPath(id)), 0o700); err != nil {
 		return err
 	}
-	// Searchable by the service user, so it can read /var/run/ld-elf.so.hints.
-	// The env file in here stays root-only (0600).
+	// Searchable by the service user, so it can read /var/run/ld-elf.so.hints and the env file.
 	if err := os.MkdirAll(privateDir(id), 0o711); err != nil {
 		return err
 	}
@@ -213,26 +243,10 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 		return err
 	}
 
-	// The process's environment, as an env file only root can read. start.sh loads it and
-	// hands it to the process; the platform's account variables always win.
-	env := map[string]string{}
-	for k, v := range cell.Env {
-		env[k] = v
-	}
-	for k, v := range map[string]string{"HOME": "/home/svc", "USER": "svc", "LOGNAME": "svc", "SHELL": "/bin/sh", "PATH": "/usr/local/bin:/usr/bin:/bin"} {
-		env[k] = v
-	}
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var envFile strings.Builder
-	for _, k := range keys {
-		fmt.Fprintf(&envFile, "export %s=%s\n", k, shellQuote(env[k]))
-	}
-
-	command := "cd " + shellQuote("/srv/"+strings.TrimPrefix(cell.RootDir, "/")) + " && exec " + cell.Entrypoint
+	// The process's environment, as an env file. The account variables always win. Only the
+	// command daemon(8) runs as svc loads it: start.sh is root, and root must never run a
+	// program with the service's variables set (LD_PRELOAD would load its code as root).
+	command := ". /var/run/env && cd " + shellQuote("/srv/"+strings.TrimPrefix(cell.RootDir, "/")) + " && exec " + cell.Entrypoint
 	// The network interface has the cell's address and no route beyond the network's range.
 	networkUp, networkConf := "", ""
 	if n := cell.Network; n != nil {
@@ -240,7 +254,6 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 		networkConf = fmt.Sprintf("\tvnet.interface += \"%sb\";\n\texec.poststop += \"/sbin/ifconfig %sa destroy\";\n", netEpair(lc.Index), netEpair(lc.Index))
 	}
 	files := map[string]string{
-		"env": envFile.String(),
 		"start.sh": strings.Join([]string{
 			"set -e",
 			"ifconfig lo0 inet 127.0.0.1/8 up",
@@ -249,7 +262,6 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 			networkUp,
 			ldconfigScript,
 			"unset TERM",
-			". /var/run/env",
 			"exec /usr/sbin/daemon -f -r -R 2 -S -m 3 -l local0 -s info -T angel-workload -u svc -t cell-" + id +
 				" -P /var/run/svc.pid -p /var/run/svc.child.pid" +
 				" /bin/sh -c " + shellQuote(command),
@@ -261,9 +273,12 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 `,
 	}
 	for f, body := range files {
-		if err := os.WriteFile(filepath.Join(privateDir(id), f), []byte(body), 0o600); err != nil {
+		if err := writeNewFile(filepath.Join(privateDir(id), f), body, 0o600, -1); err != nil {
 			return err
 		}
+	}
+	if err := writeNewFile(filepath.Join(privateDir(id), "env"), envScript(accountEnv(cell.Env)), 0o400, svcUID); err != nil {
+		return err
 	}
 
 	var rctlScript strings.Builder
@@ -331,6 +346,29 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 	}
 	lc.StartedAt = time.Now()
 	return nil
+}
+
+// writeNewFile replaces path with a new file, never writing through what was there. uid -1
+// leaves the owner as root.
+func writeNewFile(path, body string, mode os.FileMode, uid int) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	if uid >= 0 {
+		if err := f.Chown(uid, uid); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	if _, err := f.WriteString(body); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // rctlRules turns a cell's (or build's) placed resources into rctl rules for its jail.

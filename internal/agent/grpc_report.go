@@ -71,7 +71,7 @@ func (a *Agent) pendingReports() []*runnerv1.StatusReport {
 func statusReport(path string, body any) (*runnerv1.StatusReport, string, error) {
 	switch {
 	case len(path) > len("/internal/cells/") && path[:len("/internal/cells/")] == "/internal/cells/":
-		id := pathID(path, "/internal/cells/", "/status")
+		id := pathID(path, "/internal/cells/")
 		status, ok := body.(api.CellStatus)
 		if !ok {
 			return nil, "", fmt.Errorf("cell report has the wrong type")
@@ -88,7 +88,7 @@ func statusReport(path string, body any) (*runnerv1.StatusReport, string, error)
 			CellId: id, ActualState: state, Ip: status.IP, Ready: status.Ready, Restarts: restarts, LastExitReason: status.LastExitReason,
 		}}}, "cell:" + id, nil
 	case hasPrefix(path, "/internal/releases/"):
-		id := pathID(path, "/internal/releases/", "/status")
+		id := pathID(path, "/internal/releases/")
 		status, ok := body.(api.ReleaseStatus)
 		if !ok {
 			return nil, "", fmt.Errorf("release report has the wrong type")
@@ -103,14 +103,14 @@ func statusReport(path string, body any) (*runnerv1.StatusReport, string, error)
 		}
 		return &runnerv1.StatusReport{Body: &runnerv1.StatusReport_Release{Release: rep}}, "release:" + id, nil
 	case hasPrefix(path, "/internal/runtime-versions/"):
-		id := pathID(path, "/internal/runtime-versions/", "/status")
+		id := pathID(path, "/internal/runtime-versions/")
 		rep, err := runtimeReport(id, body)
 		if err != nil {
 			return nil, "", err
 		}
 		return &runnerv1.StatusReport{Body: &runnerv1.StatusReport_Runtime{Runtime: rep}}, "runtime:" + id, nil
 	case hasPrefix(path, "/internal/volumes/"):
-		id := pathID(path, "/internal/volumes/", "/status")
+		id := pathID(path, "/internal/volumes/")
 		status, ok := body.(api.VolumeStatus)
 		if !ok {
 			return nil, "", fmt.Errorf("volume report has the wrong type")
@@ -179,7 +179,8 @@ func runtimeReport(id string, body any) (*runnerv1.RuntimeReport, error) {
 	return rep, nil
 }
 
-func pathID(path, prefix, suffix string) string {
+func pathID(path, prefix string) string {
+	const suffix = "/status"
 	id := path[len(prefix):]
 	if len(id) >= len(suffix) && id[len(id)-len(suffix):] == suffix {
 		id = id[:len(id)-len(suffix)]
