@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -300,9 +299,7 @@ func (a *Agent) checkLibraries(meta buildLogMeta, root string) error {
 }
 
 func (a *Agent) reportRuntimeDestroyed(ctx context.Context, rv api.RuntimeVersion) {
-	if _, err := a.client.call(ctx, http.MethodPost, "/internal/runtime-versions/"+rv.ID+"/status", map[string]any{"destroyed": true}, nil); err != nil {
-		a.log.Warn("reporting destroyed runtime version", "error", err)
-	}
+	a.report(ctx, "/internal/runtime-versions/"+rv.ID+"/status", map[string]any{"destroyed": true})
 }
 
 func (a *Agent) reportRuntime(ctx context.Context, rv api.RuntimeVersion, status string) {
@@ -319,7 +316,5 @@ func (a *Agent) reportRuntime(ctx context.Context, rv api.RuntimeVersion, status
 		body["size_bytes"] = atoi(size)
 		body["packages"] = strings.Fields(pkgs)
 	}
-	if _, err := a.client.call(ctx, http.MethodPost, "/internal/runtime-versions/"+rv.ID+"/status", body, nil); err != nil {
-		a.log.Warn("reporting runtime version", "error", err)
-	}
+	a.report(ctx, "/internal/runtime-versions/"+rv.ID+"/status", body)
 }

@@ -124,43 +124,12 @@ func (a *Agent) attachFile(parent context.Context, offer api.FileOffer) {
 	}
 	_ = wire.JSON(result)
 }
-func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload *fileBodyReader, wire *api.FileWire) (api.FileResponse, error) {
-	// Copy authorization from the latest watch snapshot before taking the volume
-	// lock. Reconciliation never waits on this lock while holding a.mu.
-	a.mu.Lock()
-	valid := false
-	if a.snap != nil {
-		for _, v := range a.snap.Volumes {
-			if v.ID == offer.Volume && v.NamespaceID == offer.Namespace && v.DesiredState != "deleted" {
-				valid = true
-				break
-			}
-		}
-	}
-	a.mu.Unlock()
-	if !valid {
-		return api.FileResponse{}, failFile(404, "This volume is not available on this runner.")
-	}
-	lock := a.volumeFileLock(offer.Volume)
-	// A channel-free TryLock loop keeps cancelled queued operations cancellable.
-	for !lock.TryLock() {
-		if !sleep(ctx, 50*time.Millisecond) {
-			return api.FileResponse{}, ctx.Err()
-		}
-	}
-	defer lock.Unlock()
-	if err := ctx.Err(); err != nil {
-		return api.FileResponse{}, err
-	}
-	dir, err := zfsMountpoint(a.volumeDataset(offer.Namespace, offer.Volume))
-	if err != nil {
-		return api.FileResponse{}, failFile(503, "The volume filesystem is unavailable.")
-	}
-	fs, err := openVolumeFS(dir, svcUID)
+func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.Reader, wire *api.FileWire) (api.FileResponse, error) {
+	fs, release, err := a.prepareVolume(ctx, offer)
 	if err != nil {
 		return api.FileResponse{}, err
 	}
-	defer fs.root.Close()
+	defer release()
 	req := offer.Request
 	switch req.Op {
 	case "list":
@@ -207,4 +176,44 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload *fi
 		response.Revision = revision([]byte(req.Content))
 	}
 	return response, nil
+}
+
+// prepareVolume checks the snapshot, then locks and opens the volume filesystem.
+// The returned function closes the filesystem and releases the lock.
+func (a *Agent) prepareVolume(ctx context.Context, offer api.FileOffer) (*volumeFS, func(), error) {
+	a.mu.Lock()
+	valid := false
+	if a.snap != nil {
+		for _, v := range a.snap.Volumes {
+			if v.ID == offer.Volume && v.NamespaceID == offer.Namespace && v.DesiredState != "deleted" {
+				valid = true
+				break
+			}
+		}
+	}
+	a.mu.Unlock()
+	if !valid {
+		return nil, nil, failFile(404, "This volume is not available on this runner.")
+	}
+	lock := a.volumeFileLock(offer.Volume)
+	for !lock.TryLock() {
+		if !sleep(ctx, 50*time.Millisecond) {
+			return nil, nil, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		lock.Unlock()
+		return nil, nil, err
+	}
+	dir, err := zfsMountpoint(a.volumeDataset(offer.Namespace, offer.Volume))
+	if err != nil {
+		lock.Unlock()
+		return nil, nil, failFile(503, "The volume filesystem is unavailable.")
+	}
+	fs, err := openVolumeFS(dir, svcUID)
+	if err != nil {
+		lock.Unlock()
+		return nil, nil, err
+	}
+	return fs, func() { fs.root.Close(); lock.Unlock() }, nil
 }

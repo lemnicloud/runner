@@ -3,7 +3,9 @@ package agent
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
+	"strings"
 )
 
 // Config is the runner's bootstrap file: only what it needs before it can reach the backend.
@@ -25,6 +27,13 @@ type Config struct {
 	// Address for the Prometheus exporter (/metrics), for example 127.0.0.1:9101. Empty
 	// turns it off. Its series carry namespace and service IDs: keep it off public networks.
 	MetricsListen string `json:"metrics_listen"`
+	// GRPCTarget is host:port of the backend runner service. Empty keeps the HTTP control plane.
+	// A runner with this set does not fall back to HTTP.
+	GRPCTarget     string `json:"grpc_target,omitempty"`
+	GRPCCAFile     string `json:"grpc_ca_file,omitempty"`
+	GRPCServerName string `json:"grpc_server_name,omitempty"`
+	// GRPCPlaintext is allowed only when GRPCTarget is a loopback address.
+	GRPCPlaintext bool `json:"grpc_plaintext,omitempty"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -46,7 +55,32 @@ func LoadConfig(path string) (*Config, error) {
 	if c.BackendURL == "" || c.Name == "" {
 		return nil, errors.New("backend_url and name are required")
 	}
+	if err := c.validateGRPC(); err != nil {
+		return nil, err
+	}
 	return c, nil
+}
+
+func (c *Config) validateGRPC() error {
+	if c.GRPCTarget == "" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(c.GRPCTarget)
+	if err != nil {
+		return errors.New("grpc_target must be host:port")
+	}
+	if c.GRPCPlaintext && !loopbackHost(host) {
+		return errors.New("grpc_plaintext is only allowed for a loopback grpc_target")
+	}
+	return nil
+}
+
+func loopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // credentials are what registration returns; the secret is never shown again.

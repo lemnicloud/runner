@@ -36,8 +36,13 @@ The policy cannot be replaced while loaded. Use a maintenance window for each ru
 | `dns_conf_file`, `dns_control` | `/var/unbound/conf.d/angel-networks.conf`, `local-unbound-control` | Networks' private DNS: the file the runner writes, and the command it runs with `reload` |
 | `jail_conf_dir` | `/var/db/angel/jails` | Generated `jail.conf`, fstab and rctl files per cell. Set it before the first cell starts: stopping a cell reads its config from here |
 | `metrics_listen` | (off) | Address of the Prometheus exporter, for example `127.0.0.1:9101`. Serves `GET /metrics` (see below) |
+| `grpc_target` | (off) | `host:port` of the backend runner gRPC service. Empty keeps HTTP. When set, control, file transfer, and shells use gRPC and do not fall back to HTTP |
+| `grpc_ca_file`, `grpc_server_name` | system pool, target host | PEM CA bundle and optional TLS server name |
+| `grpc_plaintext` | false | Allowed only when `grpc_target` is a loopback address |
 
 Cell environment files always live on the `/var/run/angel` tmpfs: they hold secrets.
+
+The backend listens for runner gRPC on `127.0.0.1:7443` with no extra flags. Set `--grpcListen` to move it, or pass an empty value to turn it off. Plaintext is only allowed on a loopback listen address. Any other address needs `--grpcCert` and `--grpcKey`. Runners stay on HTTP until `grpc_target` is set. Log ingest and Prometheus stay on their own ports either way.
 
 ### 1. Kernel and sysctls
 

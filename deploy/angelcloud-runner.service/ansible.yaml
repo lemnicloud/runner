@@ -17,6 +17,12 @@
     acr_resolver: 100.96.0.53                          # the cells' DNS resolver, on lo1
     acr_zfs_arc_max: ""                                # bytes; set to cap the ARC (cells' memory caps can add up to all of RAM, or more)
     acr_metrics_listen: 127.0.0.1:9101                 # Prometheus exporter (GET /metrics); "" turns it off
+    # Optional gRPC control plane. Leave these unset to keep HTTP. Do not set
+    # grpc_plaintext except for a loopback grpc_target. The backend already
+    # listens on 127.0.0.1:7443. A non-loopback --grpcListen needs a certificate.
+    # acr_grpc_target: backend.example:443
+    # acr_grpc_ca_file: ""
+    # acr_grpc_server_name: ""
     acr_dist_site: https://download.freebsd.org/releases
     acr_kmod_version: "4"
     acr_kmod_dir: "{{ acr_root }}/data/kmod"

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"angelcloud/backend/api"
+	runnerv1 "angelcloud/backend/api/runner/v1"
 )
 
 const (
@@ -49,6 +50,21 @@ type Agent struct {
 	// repoUsage is repository disk per namespace, copied into heartbeats. Reconcile writes it.
 	repoUsage map[string]api.RepoDisk
 	logs      *logCapture
+
+	runnerID    string
+	token       string
+	tokenExp    time.Time
+	tokenMu     sync.Mutex
+	generation  atomic.Uint64
+	pendingMu   sync.Mutex
+	pending     map[string]*runnerv1.StatusReport
+	pendingKick chan struct{}
+	controlOut  chan *runnerv1.RunnerToBackend
+	dataMu      sync.Mutex
+	data        runnerv1.RunnerClient
+	fileStops   sync.Map
+	journal     *mutationJournal
+	bootID      string
 }
 
 func New(cfg *Config, log *slog.Logger) *Agent {
@@ -68,6 +84,9 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	if err := a.serveMetrics(ctx); err != nil {
 		return err
+	}
+	if a.cfg.GRPCTarget != "" {
+		return a.runGRPC(ctx)
 	}
 	if err := a.ensureRegistered(ctx); err != nil {
 		return err

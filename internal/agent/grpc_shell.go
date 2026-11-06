@@ -1,0 +1,124 @@
+package agent
+
+import (
+	"context"
+	"os/exec"
+	"strings"
+
+	runnerv1 "angelcloud/backend/api/runner/v1"
+	"github.com/creack/pty"
+)
+
+func (a *Agent) runGRPCShell(ctx context.Context, open *runnerv1.OpenShell) {
+	if open == nil || open.GetRequestId() == "" {
+		return
+	}
+	client := a.dataClient()
+	if client == nil {
+		return
+	}
+	stream, err := client.Shell(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			a.log.Warn("opening a shell failed", "cell", open.GetCellId(), "error", err)
+		}
+		return
+	}
+	if err := stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_Attach{Attach: &runnerv1.ShellAttach{
+		RequestId: open.GetRequestId(), SessionGeneration: a.generation.Load(), Nonce: open.GetNonce(),
+	}}}); err != nil {
+		return
+	}
+	if _, err := stream.Recv(); err != nil {
+		return
+	}
+	msg := a.startShell(open)
+	if msg != "" {
+		_ = stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_StartError{StartError: &runnerv1.ShellStartError{Message: msg}}})
+		return
+	}
+	a.bridgeGRPCShell(ctx, open, stream)
+}
+
+func (a *Agent) startShell(open *runnerv1.OpenShell) string {
+	a.mu.Lock()
+	lc := a.state.Cells[open.GetCellId()]
+	gen := 0
+	if lc != nil {
+		gen = lc.Generation
+	}
+	a.mu.Unlock()
+	if gen == 0 || (open.GetCellGeneration() != 0 && open.GetCellGeneration() != uint64(gen)) {
+		return "This cell isn't running."
+	}
+	return ""
+}
+
+func (a *Agent) bridgeGRPCShell(ctx context.Context, open *runnerv1.OpenShell, stream runnerv1.Runner_ShellClient) {
+	a.mu.Lock()
+	lc := a.state.Cells[open.GetCellId()]
+	gen := 0
+	if lc != nil {
+		gen = lc.Generation
+	}
+	a.mu.Unlock()
+	dir := open.GetWorkdir()
+	if !strings.HasPrefix(dir, "/srv") || strings.Contains(dir, "..") {
+		dir = "/srv"
+	}
+	program := shellProgram(open.GetShell())
+	if program == "" || gen == 0 {
+		_ = stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_StartError{StartError: &runnerv1.ShellStartError{Message: "The shell didn't start."}}})
+		return
+	}
+	cmd := exec.Command("jexec", "-U", "svc", jailName(open.GetCellId(), gen), "/bin/sh", "-c", "cd "+shellQuote(dir)+" && exec "+shellQuote(program))
+	cmd.Env = shellEnv(privateDir(open.GetCellId()) + "/env")
+	ptmx, err := pty.Start(cmd)
+	if err != nil {
+		a.log.Warn("opening a shell failed", "cell", open.GetCellId(), "error", err)
+		_ = stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_StartError{StartError: &runnerv1.ShellStartError{Message: "The shell didn't start."}}})
+		return
+	}
+	defer ptmx.Close()
+	defer cmd.Process.Kill()
+	go cmd.Wait()
+	a.log.Info("shell open", "cell", open.GetCellId())
+	defer a.log.Info("shell closed", "cell", open.GetCellId())
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := ptmx.Read(buf)
+			if n > 0 {
+				chunk := append([]byte(nil), buf[:n]...)
+				if stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_Stdout{Stdout: &runnerv1.ShellStdout{Data: chunk}}}) != nil {
+					cancel()
+					return
+				}
+			}
+			if err != nil {
+				cancel()
+				return
+			}
+		}
+	}()
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			return
+		}
+		switch {
+		case msg.GetStdin() != nil:
+			if _, err := ptmx.Write(msg.GetStdin().GetData()); err != nil {
+				return
+			}
+		case msg.GetResize() != nil:
+			cols, rows := msg.GetResize().GetCols(), msg.GetResize().GetRows()
+			if cols >= 1 && cols <= 500 && rows >= 1 && rows <= 500 {
+				_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+			}
+		}
+	}
+}
