@@ -66,7 +66,7 @@ func snapshotFromProto(s *runnerv1.Snapshot, runnerID string) (*api.WatchRespons
 	for _, v := range s.GetVolumes() {
 		out.Volumes = append(out.Volumes, api.Volume{
 			ID: v.GetId(), NamespaceID: v.GetNamespaceId(), SizeMB: int(v.GetSizeMb()),
-			ServiceID: v.GetServiceId(), DesiredState: v.GetDesiredState(),
+			ServiceID: v.GetServiceId(), DesiredState: v.GetDesiredState(), S3: v.GetS3(), Public: v.GetPublic(),
 		})
 	}
 	for _, q := range s.GetQuotas() {

@@ -300,3 +300,14 @@ func TestRctlRules(t *testing.T) {
 		}
 	}
 }
+
+func TestVolumeStorageType(t *testing.T) {
+	for _, c := range []struct {
+		s3, public bool
+		want       string
+	}{{false, false, "disk"}, {false, true, "disk"}, {true, false, "s3_private"}, {true, true, "s3_public"}} {
+		if got := volumeStorageType(api.Volume{S3: c.s3, Public: c.public}); got != c.want {
+			t.Errorf("s3=%v public=%v: %s, want %s", c.s3, c.public, got, c.want)
+		}
+	}
+}

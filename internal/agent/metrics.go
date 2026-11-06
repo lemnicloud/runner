@@ -99,10 +99,23 @@ func (a *Agent) saveMetricsTargets(snap *api.WatchResponse) {
 		}
 		t.volumes = append(t.volumes, metricsVolume{
 			dataset: a.volumeDataset(v.NamespaceID, v.ID),
-			labels:  labelSet("namespace_id", v.NamespaceID, "service_id", service, "volume_id", v.ID),
+			labels:  labelSet("namespace_id", v.NamespaceID, "service_id", service, "volume_id", v.ID, "storage_type", volumeStorageType(v)),
 		})
 	}
 	a.metricsTargets.Store(t)
+}
+
+// volumeStorageType is how a volume is reached: disk (only its service and the console),
+// s3_private (with an access key) or s3_public (anyone can read it). Public needs S3.
+func volumeStorageType(v api.Volume) string {
+	switch {
+	case !v.S3:
+		return "disk"
+	case v.Public:
+		return "s3_public"
+	default:
+		return "s3_private"
+	}
 }
 
 // objsetID is a dataset's object set ID, which names its kstats. It never changes for a
@@ -157,8 +170,8 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	repoQuota := &family{"angelcloud_repo_quota_bytes", "gauge", "The namespace's repository cap (zfs quota of repos/<namespace>). Absent when there is no cap.", nil}
 	rx := &family{"angelcloud_cell_network_receive_bytes_total", "counter", "Bytes the cell received, by interface (platform or private).", nil}
 	tx := &family{"angelcloud_cell_network_transmit_bytes_total", "counter", "Bytes the cell sent, by interface (platform or private).", nil}
-	used := &family{"angelcloud_volume_used_bytes", "gauge", "Space the volume uses (zfs used).", nil}
-	quota := &family{"angelcloud_volume_quota_bytes", "gauge", "The volume's size (zfs refquota).", nil}
+	used := &family{"angelcloud_volume_used_bytes", "gauge", "Space the volume uses (zfs used), by how it is reached.", nil}
+	quota := &family{"angelcloud_volume_quota_bytes", "gauge", "The volume's size (zfs refquota), by how it is reached.", nil}
 	logQueueEntries := &family{"angelcloud_log_queue_entries", "gauge", "Service log entries waiting for delivery to VictoriaLogs.", nil}
 	logQueueBytes := &family{"angelcloud_log_queue_bytes", "gauge", "Bytes of service logs waiting for delivery to VictoriaLogs.", nil}
 	logDropped := &family{"angelcloud_log_entries_dropped_total", "counter", "Service log entries discarded by the runner.", nil}

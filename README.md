@@ -153,8 +153,8 @@ Volumes, labeled `namespace_id`, `service_id` (the service it's attached to, `(n
 
 | Series | Type | Source |
 |---|---|---|
-| `angelcloud_volume_used_bytes` | gauge | `zfs used` |
-| `angelcloud_volume_quota_bytes` | gauge | `zfs refquota` (the volume's size) |
+| `angelcloud_volume_used_bytes` | gauge | `zfs used`, labeled `storage_type`: `disk`, `s3_private` or `s3_public`. Changing a volume's S3 access starts a new series |
+| `angelcloud_volume_quota_bytes` | gauge | `zfs refquota` (the volume's size), labeled `storage_type` |
 
 Service logging:
 
