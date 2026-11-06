@@ -49,11 +49,21 @@ func (a *Agent) reconcileVolume(ctx context.Context, v api.Volume) {
 		return
 	}
 	status := api.VolumeStatus{Status: "ready"}
-	if err := ensureVolume(ds, v.SizeMB); err != nil {
+	err := ensureVolume(ds, v.SizeMB)
+	var shrink *volumeShrinkError
+	switch {
+	case errors.As(err, &shrink):
+		// The volume still works at its old size. Only the resize didn't happen.
+		a.log.Error("shrinking volume", "volume", v.ID, "error", err)
+		status.Error = "This volume stores more than its new size, so it kept its previous size."
+	case err != nil:
 		a.log.Error("preparing volume", "volume", v.ID, "error", err)
 		status = api.VolumeStatus{Status: "failed", Error: "The volume couldn't be prepared. If this keeps happening, contact your administrator."}
-	} else if used, err := run("zfs", "get", "-Hp", "-o", "value", "used", ds); err == nil {
-		status.UsedBytes, _ = strconv.ParseInt(strings.TrimSpace(used), 10, 64)
+	}
+	if status.Status == "ready" {
+		if used, err := run("zfs", "get", "-Hp", "-o", "value", "used", ds); err == nil {
+			status.UsedBytes, _ = strconv.ParseInt(strings.TrimSpace(used), 10, 64)
+		}
 	}
 	if status.Status == "ready" {
 		if dir, err := zfsMountpoint(ds); err == nil {
@@ -90,11 +100,23 @@ func ensureVolume(ds string, sizeMB int) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(current) != quota {
-		_, err = run("zfs", "set", "refquota="+quota, ds)
+	current = strings.TrimSpace(current)
+	if current == quota {
+		return nil
+	}
+	if _, err = run("zfs", "set", "refquota="+quota, ds); err != nil {
+		if now, parseErr := strconv.ParseInt(current, 10, 64); parseErr == nil && int64(sizeMB)<<20 < now {
+			return &volumeShrinkError{err}
+		}
 	}
 	return err
 }
+
+// volumeShrinkError is a smaller size ZFS refused, because the data doesn't fit.
+type volumeShrinkError struct{ err error }
+
+func (e *volumeShrinkError) Error() string { return e.err.Error() }
+func (e *volumeShrinkError) Unwrap() error { return e.err }
 
 // cellError is a cell failure whose message the service's owner can act on.
 type cellError struct{ msg string }
