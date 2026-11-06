@@ -17,16 +17,16 @@ type runtimeBuildProgress struct {
 
 func (p *runtimeBuildProgress) stage(title string, run func() error) error {
 	p.current++
-	label := fmt.Sprintf("[%02d/%02d] %s", p.current, runtimeBuildStages, title)
-	p.emit(label + " START")
+	label := fmt.Sprintf("==> angelcloud :: Stage %02d of %02d :: %s", p.current, runtimeBuildStages, title)
+	p.emit(label + " :: START")
 	started := time.Now()
 	err := run()
 	elapsed := time.Since(started).Round(time.Millisecond)
 	if err != nil {
-		p.emit(fmt.Sprintf("%s FAILED after %s: %s", label, elapsed, err))
+		p.emit(fmt.Sprintf("%s :: FAILED after %s: %s", label, elapsed, err))
 		return fmt.Errorf("%s: %w", label, err)
 	}
-	p.emit(fmt.Sprintf("%s DONE in %s", label, elapsed))
+	p.emit(fmt.Sprintf("%s :: DONE in %s", label, elapsed))
 	return nil
 }
 
