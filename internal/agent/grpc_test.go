@@ -21,6 +21,10 @@ func TestGRPCConfig(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	write(`{"backend_url":"http://127.0.0.1:3000","name":"vm1"}`)
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("a runner without grpc_target was accepted")
+	}
 	write(`{"backend_url":"http://127.0.0.1:3000","name":"vm1","grpc_target":"10.0.0.8:443","grpc_plaintext":true}`)
 	if _, err := LoadConfig(path); err == nil {
 		t.Fatal("plaintext to a public host was accepted")

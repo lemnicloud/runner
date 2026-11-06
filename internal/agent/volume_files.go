@@ -4,126 +4,17 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"net/http"
-	"strings"
 	"sync"
 	"time"
 
 	"angelcloud/backend/api"
-	"github.com/coder/websocket"
 )
 
 func (a *Agent) volumeFileLock(id string) *sync.Mutex {
 	v, _ := a.fileLocks.LoadOrStore(id, &sync.Mutex{})
 	return v.(*sync.Mutex)
 }
-func (a *Agent) fileLoop(ctx context.Context) {
-	slots := make(chan struct{}, 16)
-	for ctx.Err() == nil {
-		var offer api.FileOffer
-		status, err := a.client.call(ctx, http.MethodGet, "/internal/file-operations", nil, &offer)
-		if err != nil {
-			if ctx.Err() == nil {
-				a.log.Warn("file poll failed", "error", err)
-				sleep(ctx, 3*time.Second)
-			}
-			continue
-		}
-		if status == 204 || offer.ID == "" {
-			continue
-		}
-		select {
-		case slots <- struct{}{}:
-		case <-ctx.Done():
-			return
-		}
-		go func() { defer func() { <-slots }(); a.attachFile(ctx, offer) }()
-	}
-}
 
-type fileBodyReader struct {
-	wire    *api.FileWire
-	pending []byte
-	ended   bool
-	onEnd   func()
-}
-
-func (r *fileBodyReader) Read(b []byte) (int, error) {
-	for len(r.pending) == 0 {
-		if r.ended {
-			return 0, io.EOF
-		}
-		kind, data, e := r.wire.Read()
-		if e != nil {
-			return 0, e
-		}
-		switch kind {
-		case api.FileData:
-			r.pending = data
-		case api.FileEnd:
-			r.ended = true
-			if r.onEnd != nil {
-				r.onEnd()
-			}
-		case api.FileHeartbeat:
-		default:
-			return 0, failFile(400, "Invalid upload stream.")
-		}
-	}
-	n := copy(b, r.pending)
-	r.pending = r.pending[n:]
-	return n, nil
-}
-func (a *Agent) attachFile(parent context.Context, offer api.FileOffer) {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-	dialCtx, stop := context.WithTimeout(ctx, 20*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, strings.Replace(a.client.base, "http", "ws", 1)+"/internal/file-operations/"+offer.ID, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{a.client.tokenValue()}}})
-	stop()
-	if err != nil {
-		return
-	}
-	defer conn.CloseNow()
-	conn.SetReadLimit(128 << 10)
-	wire := &api.FileWire{Conn: websocket.NetConn(ctx, conn, websocket.MessageBinary)}
-	// Heartbeats keep long scans/copies alive; cancellation closes the transport.
-	go func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if wire.Write(api.FileHeartbeat, nil) != nil {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-	req := offer.Request
-	monitor := func() {
-		for {
-			kind, _, err := wire.Read()
-			if err != nil || kind != api.FileHeartbeat {
-				cancel()
-				return
-			}
-		}
-	}
-	var upload *fileBodyReader
-	if req.Op == "upload" {
-		upload = &fileBodyReader{wire: wire, onEnd: func() { go monitor() }}
-	} else {
-		go monitor()
-	}
-	result, err := a.executeFile(ctx, offer, upload, wire)
-	if err != nil {
-		result = fileResult(err)
-	}
-	_ = wire.JSON(result)
-}
 func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.Reader, wire *api.FileWire) (api.FileResponse, error) {
 	fs, release, err := a.prepareVolume(ctx, offer)
 	if err != nil {

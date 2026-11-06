@@ -4,14 +4,8 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
-	"net/http"
-	"os"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,12 +62,15 @@ type Agent struct {
 }
 
 func New(cfg *Config, log *slog.Logger) *Agent {
-	return &Agent{cfg: cfg, log: log, client: newClient(cfg.BackendURL), reported: map[string]api.CellStatus{}, done: map[string]bool{}, reportedVolumes: map[string]api.VolumeStatus{}, building: map[string]string{}}
+	return &Agent{cfg: cfg, log: log, client: newClient(), reported: map[string]api.CellStatus{}, done: map[string]bool{}, reportedVolumes: map[string]api.VolumeStatus{}, building: map[string]string{}}
 }
 
 func (a *Agent) Run(ctx context.Context) error {
 	if err := requireResourceHiding(); err != nil {
 		return err
+	}
+	if a.cfg.GRPCTarget == "" {
+		return errors.New("grpc_target is required")
 	}
 	st, err := loadState(a.cfg.StateFile)
 	if err != nil {
@@ -85,108 +82,7 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err := a.serveMetrics(ctx); err != nil {
 		return err
 	}
-	if a.cfg.GRPCTarget != "" {
-		return a.runGRPC(ctx)
-	}
-	if err := a.ensureRegistered(ctx); err != nil {
-		return err
-	}
-	for {
-		if err := a.client.login(ctx); err == nil {
-			break
-		} else {
-			a.log.Warn("login failed, retrying", "error", err)
-		}
-		if !sleep(ctx, 3*time.Second) {
-			return ctx.Err()
-		}
-	}
-	a.log.Info("logged in", "runner", a.client.creds.Name)
-
-	go a.heartbeatLoop(ctx)
-	go a.resyncLoop(ctx)
-	go a.shellLoop(ctx)
-	go a.fileLoop(ctx)
-	return a.watchLoop(ctx)
-}
-
-// ensureRegistered turns the join token into credentials the first time the runner starts.
-func (a *Agent) ensureRegistered(ctx context.Context) error {
-	if b, err := os.ReadFile(a.cfg.CredentialsFile); err == nil {
-		return json.Unmarshal(b, &a.client.creds)
-	}
-	if a.cfg.JoinToken == "" {
-		return errors.New("no credentials yet and no join_token in the config")
-	}
-	osv, _ := run("uname", "-U")
-	arch, _ := run("uname", "-p")
-	mem, _ := run("sysctl", "-n", "hw.physmem")
-	req := api.RegisterRequest{
-		Token:          a.cfg.JoinToken,
-		Name:           a.cfg.Name,
-		MachineArch:    strings.TrimSpace(arch),
-		OSVersion:      atoi(osv),
-		CPUCount:       runtime.NumCPU(),
-		MemoryBytes:    int64(atoi(mem)),
-		PrivateAddress: a.cfg.PrivateAddress,
-	}
-	var res api.RegisterResponse
-	if _, err := a.client.do(ctx, http.MethodPost, "/internal/runners/register", req, &res, false); err != nil {
-		return fmt.Errorf("registering: %w", err)
-	}
-	a.client.creds = credentials{Name: res.Name, Secret: res.Secret}
-	b, _ := json.Marshal(a.client.creds)
-	if err := os.MkdirAll(filepath.Dir(a.cfg.CredentialsFile), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(a.cfg.CredentialsFile, b, 0o600); err != nil {
-		return err
-	}
-	a.log.Info("registered", "runner", res.Name, "pool", res.PoolID)
-	return nil
-}
-
-func (a *Agent) heartbeatLoop(ctx context.Context) {
-	for {
-		a.mu.Lock()
-		usage := a.repoUsage
-		a.mu.Unlock()
-		if _, err := a.client.call(ctx, http.MethodPost, "/internal/heartbeat", api.Heartbeat{AppliedRevision: a.applied.Load(), RepoUsage: usage}, nil); err != nil && ctx.Err() == nil {
-			a.log.Warn("heartbeat failed", "error", err)
-		}
-		if !sleep(ctx, heartbeatEvery) {
-			return
-		}
-	}
-}
-
-// watchLoop long-polls the backend and reconciles every new revision.
-func (a *Agent) watchLoop(ctx context.Context) error {
-	var since int64
-	for ctx.Err() == nil {
-		var snap api.WatchResponse
-		status, err := a.client.call(ctx, http.MethodGet, "/internal/watch?since="+strconv.FormatInt(since, 10), nil, &snap)
-		if err != nil {
-			if ctx.Err() == nil {
-				a.log.Warn("watch failed", "error", err)
-				sleep(ctx, 3*time.Second)
-			}
-			continue
-		}
-		if status == http.StatusNoContent {
-			continue
-		}
-		// An empty or foreign answer must never be applied: an empty desired state
-		// would mean "destroy every cell".
-		if snap.Runner.ID == "" || snap.Revision <= 0 {
-			a.log.Warn("ignoring an incomplete watch response", "status", status)
-			sleep(ctx, 3*time.Second)
-			continue
-		}
-		since = snap.Revision
-		a.reconcile(ctx, &snap)
-	}
-	return ctx.Err()
+	return a.runGRPC(ctx)
 }
 
 // resyncLoop re-applies the last snapshot periodically, so drift (a crashed jail, an

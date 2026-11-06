@@ -27,8 +27,8 @@ type Config struct {
 	// Address for the Prometheus exporter (/metrics), for example 127.0.0.1:9101. Empty
 	// turns it off. Its series carry namespace and service IDs: keep it off public networks.
 	MetricsListen string `json:"metrics_listen"`
-	// GRPCTarget is host:port of the backend runner service. Empty keeps the HTTP control plane.
-	// A runner with this set does not fall back to HTTP.
+	// GRPCTarget is host:port of the backend runner service. It is required.
+	// The runner does not call the backend over HTTP.
 	GRPCTarget     string `json:"grpc_target,omitempty"`
 	GRPCCAFile     string `json:"grpc_ca_file,omitempty"`
 	GRPCServerName string `json:"grpc_server_name,omitempty"`
@@ -63,7 +63,7 @@ func LoadConfig(path string) (*Config, error) {
 
 func (c *Config) validateGRPC() error {
 	if c.GRPCTarget == "" {
-		return nil
+		return errors.New("grpc_target is required")
 	}
 	host, _, err := net.SplitHostPort(c.GRPCTarget)
 	if err != nil {

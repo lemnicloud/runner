@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -487,13 +486,7 @@ func checkoutMessage(err error) string {
 }
 
 func (a *Agent) report(ctx context.Context, path string, body any) {
-	if a.cfg.GRPCTarget != "" {
-		a.reportGRPC(ctx, path, body)
-		return
-	}
-	if _, err := a.client.call(ctx, http.MethodPost, path, body, nil); err != nil {
-		a.log.Warn("report failed", "path", path, "error", err)
-	}
+	a.reportGRPC(ctx, path, body)
 }
 
 // userinfo matches the credentials part of a URL (scheme://user:secret@host).
