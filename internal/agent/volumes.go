@@ -55,6 +55,14 @@ func (a *Agent) reconcileVolume(ctx context.Context, v api.Volume) {
 	} else if used, err := run("zfs", "get", "-Hp", "-o", "value", "used", ds); err == nil {
 		status.UsedBytes, _ = strconv.ParseInt(strings.TrimSpace(used), 10, 64)
 	}
+	if status.Status == "ready" {
+		if dir, err := zfsMountpoint(ds); err == nil {
+			if fs, err := openVolumeFS(dir, svcUID); err == nil {
+				fs.sweepMultipart(ctx)
+				fs.root.Close()
+			}
+		}
+	}
 	if prev, ok := a.reportedVolumes[v.ID]; !ok || prev != status {
 		a.reportedVolumes[v.ID] = status
 		a.report(ctx, "/internal/volumes/"+v.ID+"/status", status)

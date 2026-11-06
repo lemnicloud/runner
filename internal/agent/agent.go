@@ -34,6 +34,7 @@ type Agent struct {
 	done     map[string]bool // releases already checked out, so a stale snapshot doesn't redo them
 	// Last status sent per volume, so unchanged volumes aren't reported every pass.
 	fileLocks       sync.Map
+	uploadLocks     sync.Map
 	reportedVolumes map[string]api.VolumeStatus
 	// Builds running in this process: release → service.
 	building map[string]string

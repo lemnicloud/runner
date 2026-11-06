@@ -1,0 +1,72 @@
+package agent
+
+import (
+	"context"
+	"crypto/md5"
+	"encoding/hex"
+	"io"
+	"os"
+	"strings"
+	"testing"
+
+	"angelcloud/backend/api"
+)
+
+func TestVolumeStorageParentsHiddenMD5RangeAndParts(t *testing.T) {
+	f, dir := fileFixture(t)
+	ctx := context.Background()
+	mustFile(t, f.mkdirParents("a/b/c.txt"))
+	if info, err := os.Stat(dir + "/a/b"); err != nil || !info.IsDir() {
+		t.Fatal("parents", err)
+	}
+	mustFile(t, f.write(ctx, "a/b/c.txt", strings.NewReader("hello"), true, ""))
+	file, err := f.read("a/b/c.txt")
+	mustFile(t, err)
+	sum, err := getUserAttr(file, "angel_md5")
+	file.Close()
+	mustFile(t, err)
+	want := md5.Sum([]byte("hello"))
+	if sum != hex.EncodeToString(want[:]) {
+		t.Fatal(sum)
+	}
+	ranged, err := f.openRange(api.FileRequest{Path: "a/b/c.txt", Offset: 1, Length: 3})
+	mustFile(t, err)
+	buf := make([]byte, 8)
+	n, err := io.ReadFull(ranged, buf[:3])
+	ranged.Close()
+	if err != nil || n != 3 || string(buf[:3]) != "ell" {
+		t.Fatalf("range %q %v", buf[:n], err)
+	}
+	mustFile(t, os.Mkdir(dir+"/._angelcloud-secret", 0755))
+	mustFile(t, os.WriteFile(dir+"/._angelcloud-secret/hidden.txt", []byte("no"), 0644))
+	listed, err := f.list(ctx, api.FileRequest{Op: "list"})
+	mustFile(t, err)
+	for _, entry := range listed.Entries {
+		if strings.HasPrefix(entry.Name, "._angelcloud") {
+			t.Fatal("internal name listed", entry.Name)
+		}
+	}
+	if _, err := f.stat("._angelcloud-secret"); err == nil {
+		t.Fatal("stat of internal name")
+	}
+	if err := f.write(ctx, "._angelcloud-secret/x", strings.NewReader("x"), true, ""); err == nil {
+		t.Fatal("write of internal name")
+	}
+	created, err := f.createMultipart("a/b/parted")
+	mustFile(t, err)
+	part, err := f.writePart(ctx, api.FileRequest{UploadID: created.UploadID, PartNumber: 1}, strings.NewReader("xyz"))
+	mustFile(t, err)
+	done, err := f.completeMultipart(ctx, api.FileRequest{UploadID: created.UploadID, Parts: []api.FilePart{{Number: 1, ETag: part.ETag}}})
+	mustFile(t, err)
+	if !strings.HasSuffix(done.ETag, "-1") {
+		t.Fatal(done.ETag)
+	}
+	body, err := os.ReadFile(dir + "/a/b/parted")
+	mustFile(t, err)
+	if string(body) != "xyz" {
+		t.Fatal(string(body))
+	}
+	if _, err := os.Stat(dir + "/._angelcloud-storage/multipart-upload/" + created.UploadID); !os.IsNotExist(err) {
+		t.Fatal("multipart staging remains", err)
+	}
+}

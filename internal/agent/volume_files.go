@@ -10,13 +10,20 @@ import (
 	"angelcloud/backend/api"
 )
 
-func (a *Agent) volumeFileLock(id string) *sync.Mutex {
-	v, _ := a.fileLocks.LoadOrStore(id, &sync.Mutex{})
-	return v.(*sync.Mutex)
+func (a *Agent) volumeFileLock(id string) *sync.RWMutex {
+	v, _ := a.fileLocks.LoadOrStore(id, &sync.RWMutex{})
+	return v.(*sync.RWMutex)
 }
 
 func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.Reader) (api.FileResponse, error) {
-	fs, release, err := a.prepareVolume(ctx, offer)
+	mode := lockExclusive
+	switch offer.Request.Op {
+	case "list", "stat", "read", "list-parts", "list-uploads":
+		mode = lockShared
+	case "part", "part-copy":
+		mode = lockNone
+	}
+	fs, release, err := a.prepareVolume(ctx, offer, mode)
 	if err != nil {
 		return api.FileResponse{}, err
 	}
@@ -24,7 +31,36 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 	req := offer.Request
 	switch req.Op {
 	case "list":
+		if req.MaxKeys > 0 || req.Recursive || req.Prefix != "" || req.Delimiter != "" {
+			return fs.listKeys(ctx, req)
+		}
 		return fs.list(ctx, req)
+	case "stat":
+		return fs.stat(req.Path)
+	case "delete-many":
+		return fs.deleteMany(ctx, req.Paths)
+	case "multipart-create":
+		return fs.createMultipart(req.Path)
+	case "part":
+		return a.withUploadLock(req.UploadID, func() (api.FileResponse, error) {
+			return fs.writePart(ctx, req, upload)
+		})
+	case "part-copy":
+		return a.withUploadLock(req.UploadID, func() (api.FileResponse, error) {
+			return fs.copyPart(ctx, a, offer.Namespace, req)
+		})
+	case "complete":
+		return a.withUploadLock(req.UploadID, func() (api.FileResponse, error) {
+			return fs.completeMultipart(ctx, req)
+		})
+	case "abort":
+		return a.withUploadLock(req.UploadID, func() (api.FileResponse, error) {
+			return fileResult(fs.abortMultipart(req.UploadID)), nil
+		})
+	case "list-parts":
+		return fs.listParts(req.UploadID)
+	case "list-uploads":
+		return fs.listUploads()
 	case "read":
 		file, e := fs.read(req.Path)
 		if e != nil {
@@ -40,10 +76,28 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 		if upload == nil {
 			return api.FileResponse{}, failFile(400, "Missing upload.")
 		}
+		if req.Parents {
+			if e := fs.mkdirParents(req.Path); e != nil {
+				return api.FileResponse{}, e
+			}
+		}
 		err = fs.write(ctx, req.Path, upload, req.Replace, "")
-		return fileResult(err), nil
+		resp := fileResult(err)
+		if err == nil {
+			resp.ETag, _ = fs.fileETag(req.Path)
+			if info, e := fs.stat(req.Path); e == nil {
+				resp.Size = info.Size
+			}
+		}
+		return resp, nil
 	case "create":
 		err = fs.write(ctx, req.Path, bytes.NewReader(nil), false, "")
+	case "copy":
+		if req.DestinationVolume != "" && req.DestinationVolume != offer.Volume {
+			err = fs.copyFrom(ctx, a, offer.Namespace, req)
+			break
+		}
+		err = fs.mutate(ctx, req)
 	default:
 		err = fs.mutate(ctx, req)
 	}
@@ -56,7 +110,15 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 
 // prepareVolume checks the snapshot, then locks and opens the volume filesystem.
 // The returned function closes the filesystem and releases the lock.
-func (a *Agent) prepareVolume(ctx context.Context, offer api.FileOffer) (*volumeFS, func(), error) {
+type volumeLock int
+
+const (
+	lockExclusive volumeLock = iota
+	lockShared
+	lockNone
+)
+
+func (a *Agent) prepareVolume(ctx context.Context, offer api.FileOffer, mode volumeLock) (*volumeFS, func(), error) {
 	a.mu.Lock()
 	valid := false
 	if a.snap != nil {
@@ -72,24 +134,44 @@ func (a *Agent) prepareVolume(ctx context.Context, offer api.FileOffer) (*volume
 		return nil, nil, failFile(404, "This volume is not available on this runner.")
 	}
 	lock := a.volumeFileLock(offer.Volume)
-	for !lock.TryLock() {
-		if !sleep(ctx, 50*time.Millisecond) {
-			return nil, nil, ctx.Err()
+	releaseLock := func() {}
+	switch mode {
+	case lockNone:
+	case lockShared:
+		lock.RLock()
+		releaseLock = lock.RUnlock
+	default:
+		for !lock.TryLock() {
+			if !sleep(ctx, 50*time.Millisecond) {
+				return nil, nil, ctx.Err()
+			}
 		}
+		releaseLock = lock.Unlock
 	}
 	if err := ctx.Err(); err != nil {
-		lock.Unlock()
+		releaseLock()
 		return nil, nil, err
 	}
 	dir, err := zfsMountpoint(a.volumeDataset(offer.Namespace, offer.Volume))
 	if err != nil {
-		lock.Unlock()
+		releaseLock()
 		return nil, nil, failFile(503, "The volume filesystem is unavailable.")
 	}
 	fs, err := openVolumeFS(dir, svcUID)
 	if err != nil {
-		lock.Unlock()
+		releaseLock()
 		return nil, nil, err
 	}
-	return fs, func() { fs.root.Close(); lock.Unlock() }, nil
+	return fs, func() { fs.root.Close(); releaseLock() }, nil
+}
+
+func (a *Agent) withUploadLock(id string, fn func() (api.FileResponse, error)) (api.FileResponse, error) {
+	if id == "" {
+		return api.FileResponse{}, failFile(400, "Missing upload.")
+	}
+	v, _ := a.uploadLocks.LoadOrStore(id, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	return fn()
 }

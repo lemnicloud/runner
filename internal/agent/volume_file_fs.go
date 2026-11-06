@@ -3,6 +3,7 @@ package agent
 import (
 	"container/heap"
 	"context"
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -94,7 +95,7 @@ func cleanFilePath(p string) (string, error) {
 		if s == ".." {
 			return "", failFile(400, "Parent traversal isn't allowed.")
 		}
-		if strings.HasPrefix(s, ".angel-file-") {
+		if strings.HasPrefix(s, "._angelcloud") {
 			return "", failFile(400, "This name is reserved for file transfers.")
 		}
 	}
@@ -172,7 +173,7 @@ func randomFileName() string {
 	if _, e := rand.Read(b[:]); e != nil {
 		panic(e)
 	}
-	return ".angel-file-" + hex.EncodeToString(b[:])
+	return "._angelcloud-" + hex.EncodeToString(b[:])
 }
 func (f *volumeFS) own(file *os.File) error {
 	if f.uid < 0 {
@@ -273,7 +274,7 @@ func (f *volumeFS) list(ctx context.Context, req api.FileRequest) (api.FileRespo
 		}
 		batch, e := d.ReadDir(256)
 		for _, entry := range batch {
-			if strings.HasPrefix(entry.Name(), ".angel-file-") {
+			if strings.HasPrefix(entry.Name(), "._angelcloud") {
 				continue
 			}
 			s, err := statAt(d, entry.Name())
@@ -442,17 +443,25 @@ func (f *volumeFS) write(ctx context.Context, p string, r io.Reader, replace boo
 			return failFile(409, "The file changed since it was opened. Reload it before saving.")
 		}
 	}
-	tmp := randomFileName()
-	fd, e := unix.Openat(int(d.Fd()), tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	stage, tmp, e := f.stageUpload(d)
+	if e != nil {
+		return e
+	}
+	defer stage.Close()
+	fd, e := unix.Openat(int(stage.Fd()), tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if e != nil {
 		return e
 	}
 	file := os.NewFile(uintptr(fd), tmp)
-	defer func() { file.Close(); _ = unix.Unlinkat(int(d.Fd()), tmp, 0) }()
+	sum := md5.New()
+	defer func() { file.Close(); _ = unix.Unlinkat(int(stage.Fd()), tmp, 0) }()
 	if e = f.own(file); e != nil {
 		return e
 	}
-	if _, e = copyContext(ctx, file, r); e != nil {
+	if _, e = copyContext(ctx, io.MultiWriter(file, sum), r); e != nil {
+		return e
+	}
+	if e = setUserAttr(file, "angel_md5", hex.EncodeToString(sum.Sum(nil))); e != nil {
 		return e
 	}
 	if e = file.Chmod(mode); e != nil {
@@ -477,9 +486,38 @@ func (f *volumeFS) write(ctx context.Context, p string, r io.Reader, replace boo
 	}
 	// Hard-link publication is atomic and no-clobber for new files.
 	if !replace {
-		return unix.Linkat(int(d.Fd()), tmp, int(d.Fd()), n, 0)
+		if e = unix.Linkat(int(stage.Fd()), tmp, int(d.Fd()), n, 0); e != nil {
+			return e
+		}
+		return unix.Unlinkat(int(stage.Fd()), tmp, 0)
 	}
-	return unix.Renameat(int(d.Fd()), tmp, int(d.Fd()), n)
+	return unix.Renameat(int(stage.Fd()), tmp, int(d.Fd()), n)
+}
+
+func (f *volumeFS) stageUpload(dest *os.File) (*os.File, string, error) {
+	if e := mkdirAt(dest, "._angelcloud-storage", 0700); e != nil && !errors.Is(e, os.ErrExist) {
+		return nil, "", e
+	}
+	storage, e := openDirAt(dest, "._angelcloud-storage")
+	if e != nil {
+		return nil, "", e
+	}
+	defer storage.Close()
+	if e = f.own(storage); e != nil {
+		return nil, "", e
+	}
+	if e = mkdirAt(storage, "upload", 0700); e != nil && !errors.Is(e, os.ErrExist) {
+		return nil, "", e
+	}
+	up, e := openDirAt(storage, "upload")
+	if e != nil {
+		return nil, "", e
+	}
+	if e = f.own(up); e != nil {
+		up.Close()
+		return nil, "", e
+	}
+	return up, randomFileName(), nil
 }
 func removeAt(ctx context.Context, d *os.File, n string) error {
 	if e := ctx.Err(); e != nil {
@@ -547,7 +585,7 @@ func (f *volumeFS) copyAt(ctx context.Context, src *os.File, n string, dst *os.F
 		for {
 			names, e := source.Readdirnames(128)
 			for _, name := range names {
-				if strings.HasPrefix(name, ".angel-file-") {
+				if strings.HasPrefix(name, "._angelcloud") {
 					continue
 				}
 				if err := f.copyAt(ctx, source, name, dest, name); err != nil {

@@ -187,12 +187,9 @@ func TestVolumeFileInterruptedWrites(t *testing.T) {
 			t.Fatal("original lost")
 		}
 	}
-	names, e := os.ReadDir(dir)
-	mustFile(t, e)
-	for _, entry := range names {
-		if strings.HasPrefix(entry.Name(), ".angel-file-") {
-			t.Fatal("temporary file left behind")
-		}
+	upload := filepath.Join(dir, "._angelcloud-storage", "upload")
+	if entries, err := os.ReadDir(upload); err == nil && len(entries) != 0 {
+		t.Fatal("temporary file left behind")
 	}
 	if fileResult(unix.EDQUOT).Status != 507 {
 		t.Fatal("quota error not explained")
@@ -202,7 +199,7 @@ func TestVolumeFileInterruptedWrites(t *testing.T) {
 	if e := f.write(cancelled, "cancelled", strings.NewReader("bad"), false, ""); !errors.Is(e, context.Canceled) {
 		t.Fatal(e)
 	}
-	if _, e = os.Stat(filepath.Join(dir, "cancelled")); !errors.Is(e, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(dir, "cancelled")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("cancelled file published")
 	}
 }
@@ -239,14 +236,11 @@ func TestVolumeFileCopyFailureDoesNotPublishPartialTree(t *testing.T) {
 	if _, e := os.Stat(filepath.Join(dir, "destination")); !errors.Is(e, os.ErrNotExist) {
 		t.Fatal("partial tree published")
 	}
-	entries, e := os.ReadDir(dir)
-	mustFile(t, e)
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".angel-file-") {
-			t.Fatal("staging tree not cleaned")
-		}
+	upload := filepath.Join(dir, "._angelcloud-storage", "upload")
+	if staged, err := os.ReadDir(upload); err == nil && len(staged) != 0 {
+		t.Fatal("staging tree not cleaned")
 	}
-	if _, e = f.list(ctx, api.FileRequest{Op: "list", Cursor: "invalid!"}); e == nil {
+	if _, err := f.list(ctx, api.FileRequest{Op: "list", Cursor: "invalid!"}); err == nil {
 		t.Fatal("invalid listing cursor accepted")
 	}
 }

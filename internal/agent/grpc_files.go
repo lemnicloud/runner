@@ -97,7 +97,7 @@ func (a *Agent) grpcUpload(ctx context.Context, offer api.FileOffer, op *runnerv
 		reason = runnerv1.ErrorReason_ERROR_REASON_FAILED_PRECONDITION
 	}
 	_ = stream.Send(&runnerv1.TransferRunner{Body: &runnerv1.TransferRunner_Result{Result: &runnerv1.TransferResult{
-		RequestId: op.GetRequestId(), Ok: ok, Reason: reason, Message: resp.Error,
+		RequestId: op.GetRequestId(), Ok: ok, Reason: reason, Message: resp.Error, Etag: resp.ETag, Size: resp.Size,
 	}}})
 	return resp
 }
@@ -152,13 +152,13 @@ func (a *Agent) grpcDownload(ctx context.Context, offer api.FileOffer, op *runne
 			RequestId: op.GetRequestId(), Ok: false, Reason: runnerv1.ErrorReason_ERROR_REASON_FAILED_PRECONDITION, Message: resp.Error,
 		}}})
 	}
-	fs, release, err := a.prepareVolume(ctx, offer)
+	fs, release, err := a.prepareVolume(ctx, offer, lockShared)
 	if err != nil {
 		fail(err)
 		return
 	}
 	defer release()
-	file, err := fs.read(offer.Request.Path)
+	file, err := fs.openRange(offer.Request)
 	if err != nil {
 		fail(err)
 		return
@@ -183,12 +183,21 @@ func (a *Agent) grpcDownload(ctx context.Context, offer api.FileOffer, op *runne
 	if _, err := stream.Recv(); err != nil {
 		return
 	}
-	if err := stream.Send(&runnerv1.TransferRunner{Body: &runnerv1.TransferRunner_Header{Header: &runnerv1.TransferHeader{Size: stat.Size()}}}); err != nil {
+	etag, _ := fs.fileETag(offer.Request.Path)
+	size := stat.Size()
+	if offer.Request.Length > 0 && offer.Request.Length < size {
+		size = offer.Request.Length
+	}
+	if err := stream.Send(&runnerv1.TransferRunner{Body: &runnerv1.TransferRunner_Header{Header: &runnerv1.TransferHeader{Size: size, Etag: etag}}}); err != nil {
 		return
 	}
 	buf := make([]byte, api.FileChunk)
 	var off uint64
-	for {
+	left := size
+	for left > 0 {
+		if int64(len(buf)) > left {
+			buf = buf[:left]
+		}
 		n, err := file.Read(buf)
 		if n > 0 {
 			chunk := append([]byte(nil), buf[:n]...)
@@ -196,8 +205,9 @@ func (a *Agent) grpcDownload(ctx context.Context, offer api.FileOffer, op *runne
 				return
 			}
 			off += uint64(n)
+			left -= int64(n)
 		}
-		if err == io.EOF {
+		if err == io.EOF || left == 0 {
 			_ = stream.Send(&runnerv1.TransferRunner{Body: &runnerv1.TransferRunner_End{End: &runnerv1.TransferEnd{TotalBytes: off}}})
 			return
 		}
@@ -221,6 +231,10 @@ func (a *Agent) sendFileResult(ctx context.Context, op *runnerv1.FileOperation, 
 		RequestId: op.GetRequestId(), SessionGeneration: a.generation.Load(),
 		Accepted: true, Completed: true, HttpStatus: int32(resp.Status), Error: resp.Error,
 		Total: int32(resp.Total), Content: resp.Content, Revision: resp.Revision, Size: resp.Size, Next: resp.Next,
+		Etag: resp.ETag, UploadId: resp.UploadID, ModifiedUnixMs: resp.Modified.UnixMilli(),
+	}
+	for _, part := range resp.Parts {
+		result.Parts = append(result.Parts, &runnerv1.FilePart{Number: int32(part.Number), Etag: part.ETag})
 	}
 	if resp.Status >= 400 {
 		result.Completed = false
@@ -256,12 +270,19 @@ func offerFromProto(op *runnerv1.FileOperation) (api.FileOffer, error) {
 	if !ok {
 		return api.FileOffer{}, failFile(400, "Invalid file operation.")
 	}
+	if name == "part" && op.GetDestination() != "" {
+		name = "part-copy"
+	}
 	return api.FileOffer{
 		ID: op.GetRequestId(), Volume: op.GetVolumeId(), Namespace: op.GetNamespaceId(),
 		Request: api.FileRequest{
 			Op: name, Path: op.GetPath(), Destination: op.GetDestination(), Replace: op.GetReplace(),
 			Revision: op.GetRevision(), Content: op.GetContent(), Sort: op.GetSort(), Desc: op.GetDesc(),
-			Page: int(op.GetPage()), Cursor: op.GetCursor(),
+			Page: int(op.GetPage()), Cursor: op.GetCursor(), Parents: op.GetParents(),
+			Offset: op.GetOffset(), Length: op.GetLength(), Recursive: op.GetRecursive(),
+			Prefix: op.GetPrefix(), Delimiter: op.GetDelimiter(), MaxKeys: int(op.GetMaxKeys()),
+			UploadID: op.GetUploadId(), PartNumber: int(op.GetPartNumber()), Paths: op.GetPaths(),
+			DestinationVolume: op.GetDestinationVolumeId(), Parts: partsFromProto(op.GetParts()),
 		},
 	}, nil
 }
@@ -290,7 +311,31 @@ func fileOpName(op runnerv1.FileOp) (string, bool) {
 		return "upload", true
 	case runnerv1.FileOp_FILE_OP_DOWNLOAD:
 		return "download", true
+	case runnerv1.FileOp_FILE_OP_STAT:
+		return "stat", true
+	case runnerv1.FileOp_FILE_OP_DELETE_MANY:
+		return "delete-many", true
+	case runnerv1.FileOp_FILE_OP_MULTIPART_CREATE:
+		return "multipart-create", true
+	case runnerv1.FileOp_FILE_OP_PART:
+		return "part", true
+	case runnerv1.FileOp_FILE_OP_COMPLETE:
+		return "complete", true
+	case runnerv1.FileOp_FILE_OP_ABORT:
+		return "abort", true
+	case runnerv1.FileOp_FILE_OP_LIST_PARTS:
+		return "list-parts", true
+	case runnerv1.FileOp_FILE_OP_LIST_UPLOADS:
+		return "list-uploads", true
 	default:
 		return "", false
 	}
+}
+
+func partsFromProto(parts []*runnerv1.FilePart) []api.FilePart {
+	out := make([]api.FilePart, 0, len(parts))
+	for _, part := range parts {
+		out = append(out, api.FilePart{Number: int(part.GetNumber()), ETag: part.GetEtag()})
+	}
+	return out
 }

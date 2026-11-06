@@ -119,7 +119,9 @@ func mutatingFile(op runnerv1.FileOp) bool {
 	switch op {
 	case runnerv1.FileOp_FILE_OP_WRITE, runnerv1.FileOp_FILE_OP_MKDIR, runnerv1.FileOp_FILE_OP_CREATE,
 		runnerv1.FileOp_FILE_OP_RENAME, runnerv1.FileOp_FILE_OP_MOVE, runnerv1.FileOp_FILE_OP_COPY,
-		runnerv1.FileOp_FILE_OP_DELETE, runnerv1.FileOp_FILE_OP_UPLOAD:
+		runnerv1.FileOp_FILE_OP_DELETE, runnerv1.FileOp_FILE_OP_UPLOAD,
+		runnerv1.FileOp_FILE_OP_DELETE_MANY, runnerv1.FileOp_FILE_OP_MULTIPART_CREATE,
+		runnerv1.FileOp_FILE_OP_PART, runnerv1.FileOp_FILE_OP_COMPLETE, runnerv1.FileOp_FILE_OP_ABORT:
 		return true
 	default:
 		return false
