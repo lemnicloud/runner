@@ -208,13 +208,28 @@ func (a *Agent) grpcDownload(ctx context.Context, offer api.FileOffer, op *runne
 			left -= int64(n)
 		}
 		if err == io.EOF || left == 0 {
-			_ = stream.Send(&runnerv1.TransferRunner{Body: &runnerv1.TransferRunner_End{End: &runnerv1.TransferEnd{TotalBytes: off}}})
-			return
+			break
 		}
 		if err != nil {
 			_ = stream.Send(&runnerv1.TransferRunner{Body: &runnerv1.TransferRunner_Result{Result: &runnerv1.TransferResult{
 				RequestId: op.GetRequestId(), Ok: false, Reason: runnerv1.ErrorReason_ERROR_REASON_INTERNAL, Message: "The file operation failed.",
 			}}})
+			waitTransfer(stream)
+			return
+		}
+	}
+	// The caller cancels this RPC as soon as grpcDownload returns. Wait until the
+	// backend has read the body first, or that cancel resets the stream and the
+	// object comes back short.
+	if err := stream.Send(&runnerv1.TransferRunner{Body: &runnerv1.TransferRunner_End{End: &runnerv1.TransferEnd{TotalBytes: off}}}); err != nil {
+		return
+	}
+	waitTransfer(stream)
+}
+
+func waitTransfer(stream runnerv1.Runner_TransferClient) {
+	for {
+		if _, err := stream.Recv(); err != nil {
 			return
 		}
 	}
