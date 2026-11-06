@@ -48,7 +48,7 @@ func TestRuntimeOwnerResolution(t *testing.T) {
 func TestInstallRuntimeFiles(t *testing.T) {
 	dir := runtimeFilesFixture(t)
 	spec := api.RuntimeFile{Path: "/home/svc/file", Contents: "hello", Mode: "0600"}
-	if e := installRuntimeFiles(dir, []api.RuntimeFile{spec}); e != nil {
+	if e := installRuntimeFilesLogged(dir, []api.RuntimeFile{spec}, nil); e != nil {
 		t.Fatal(e)
 	}
 	info, e := os.Stat(filepath.Join(dir, "home/svc/file"))
@@ -56,7 +56,7 @@ func TestInstallRuntimeFiles(t *testing.T) {
 		t.Fatalf("mode: %v %v", info, e)
 	}
 	spec.Mode = "0755"
-	if e := installRuntimeFiles(dir, []api.RuntimeFile{spec}); e != nil {
+	if e := installRuntimeFilesLogged(dir, []api.RuntimeFile{spec}, nil); e != nil {
 		t.Fatal(e)
 	}
 	info, e = os.Stat(filepath.Join(dir, "home/svc/file"))
@@ -64,7 +64,7 @@ func TestInstallRuntimeFiles(t *testing.T) {
 		t.Fatalf("updated mode: %v %v", info, e)
 	}
 	spec.Owner = json.RawMessage(`"missing-user"`)
-	if e := installRuntimeFiles(dir, []api.RuntimeFile{spec}); e == nil {
+	if e := installRuntimeFilesLogged(dir, []api.RuntimeFile{spec}, nil); e == nil {
 		t.Fatal("accepted missing owner")
 	}
 }
@@ -75,7 +75,7 @@ func TestInstallRuntimeFilesOwnership(t *testing.T) {
 	dir := runtimeFilesFixture(t)
 	for i, owner := range []string{`1000`, `"1000:1000"`, `"svc"`, `"root"`, `"svc:svc"`} {
 		name := []string{"uid", "pair", "svc", "root", "named-pair"}[i]
-		if e := installRuntimeFiles(dir, []api.RuntimeFile{{Path: "/" + name, Contents: "owned", Mode: "0600", Owner: json.RawMessage(owner)}}); e != nil {
+		if e := installRuntimeFilesLogged(dir, []api.RuntimeFile{{Path: "/" + name, Contents: "owned", Mode: "0600", Owner: json.RawMessage(owner)}}, nil); e != nil {
 			t.Fatal(e)
 		}
 		var stat unix.Stat_t

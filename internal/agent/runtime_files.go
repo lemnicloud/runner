@@ -45,10 +45,6 @@ func runtimeOwnerID(root *os.Root, value string, group bool) (int, error) {
 	return -1, fmt.Errorf("runtime %s %q does not exist before setup_commands", kind, value)
 }
 
-func installRuntimeFiles(directory string, files []api.RuntimeFile) error {
-	return installRuntimeFilesLogged(directory, files, nil)
-}
-
 func installRuntimeFilesLogged(directory string, files []api.RuntimeFile, emit func(string)) error {
 	root, err := os.OpenRoot(directory)
 	if err != nil {

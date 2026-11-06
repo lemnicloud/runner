@@ -15,7 +15,7 @@ func (a *Agent) volumeFileLock(id string) *sync.Mutex {
 	return v.(*sync.Mutex)
 }
 
-func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.Reader, wire *api.FileWire) (api.FileResponse, error) {
+func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.Reader) (api.FileResponse, error) {
 	fs, release, err := a.prepareVolume(ctx, offer)
 	if err != nil {
 		return api.FileResponse{}, err
@@ -36,21 +36,6 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 			return api.FileResponse{}, e
 		}
 		return api.FileResponse{Status: 200, Content: string(b), Revision: revision(b)}, nil
-	case "download":
-		file, e := fs.read(req.Path)
-		if e != nil {
-			return api.FileResponse{}, e
-		}
-		defer file.Close()
-		stat, e := file.Stat()
-		if e != nil {
-			return api.FileResponse{}, e
-		}
-		if e = wire.JSON(api.FileResponse{Status: 200, Size: stat.Size()}); e != nil {
-			return api.FileResponse{}, e
-		}
-		e = wire.Send(io.LimitReader(file, stat.Size()))
-		return api.FileResponse{Status: 200}, e
 	case "upload":
 		if upload == nil {
 			return api.FileResponse{}, failFile(400, "Missing upload.")

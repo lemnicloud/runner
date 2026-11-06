@@ -55,7 +55,7 @@ func (a *Agent) execGRPCFile(ctx context.Context, offer api.FileOffer, op *runne
 		a.grpcDownload(ctx, offer, op)
 		return api.FileResponse{Status: 200}
 	default:
-		resp, err := a.executeFile(ctx, offer, nil, nil)
+		resp, err := a.executeFile(ctx, offer, nil)
 		if err != nil {
 			return fileResult(err)
 		}
@@ -83,7 +83,7 @@ func (a *Agent) grpcUpload(ctx context.Context, offer api.FileOffer, op *runnerv
 	go func() {
 		copyErr <- readUpload(ctx, stream, pw)
 	}()
-	resp, err := a.executeFile(ctx, offer, pr, nil)
+	resp, err := a.executeFile(ctx, offer, pr)
 	_ = pr.Close()
 	if err != nil {
 		resp = fileResult(err)
