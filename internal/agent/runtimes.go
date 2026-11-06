@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"angelcloud/backend/api"
 )
@@ -75,7 +76,7 @@ func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) 
 		a.log.Info("building runtime version", "runtime", rv.Runtime, "version", rv.Version)
 		a.reportRuntime(ctx, rv, "building")
 		if err := a.buildTemplate(snap.Runner.ID, rv); err != nil {
-			a.log.Error("runtime build failed", "runtime", rv.Runtime, "error", err)
+			a.log.Error("runtime build failed", "runtime", rv.Runtime, "version", rv.Version, "runtime_version", rv.ID, "error", err)
 			a.reportRuntime(ctx, rv, "failed")
 			continue
 		}
@@ -84,118 +85,217 @@ func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) 
 	}
 }
 
-func (a *Agent) buildTemplate(runnerID string, rv api.RuntimeVersion) error {
-	// Account 0 is the operator tenant. Service builds never use this path.
+func (a *Agent) buildTemplate(runnerID string, rv api.RuntimeVersion) (buildErr error) {
+	// Account 0 is the operator tenant. Never include file contents or shell
+	// script text in progress messages; child stdout/stderr remains streamed.
 	meta := buildLogMeta{AllowZero: true, RuntimeID: rv.Runtime, RuntimeVersionID: rv.ID, RunnerID: runnerID}
-	step := func(name string, args ...string) error {
-		return a.runStream(meta, name, args...)
-	}
+	emit := func(message string) { a.logs.writeText(meta, message) }
+	progress := runtimeBuildProgress{emit: emit}
+	step := func(name string, args ...string) error { return a.runStream(meta, name, args...) }
 	ds, snapshot := a.templateDataset(rv)
-	if zfsExists(ds) {
-		// A half-built template from an interrupted build; start over.
-		if err := step("zfs", "destroy", "-r", ds); err != nil {
-			return err
+	started := time.Now()
+	emit(fmt.Sprintf("BUILD START runtime=%q version=%d runtime_version=%q runner=%q dataset=%q snapshot=%q", rv.Runtime, rv.Version, rv.ID, runnerID, ds, snapshot))
+	defer func() {
+		if buildErr != nil {
+			emit(fmt.Sprintf("BUILD FAILED after %s: %s", time.Since(started).Round(time.Millisecond), buildErr))
+		} else {
+			emit(fmt.Sprintf("BUILD READY after %s: snapshot=%q", time.Since(started).Round(time.Millisecond), snapshot))
 		}
-	}
-	if err := step("zfs", "create", "-p", ds); err != nil {
-		return err
-	}
-	root, err := zfsMountpoint(ds)
-	if err != nil {
-		return err
-	}
-
+	}()
 	var base, pkgs, setup, smoke []string
 	var files []api.RuntimeFile
-	_ = json.Unmarshal(rv.BasePackages, &base)
-	_ = json.Unmarshal(rv.Packages, &pkgs)
-	_ = json.Unmarshal(rv.SetupCommands, &setup)
-	_ = json.Unmarshal(rv.SmokeTests, &smoke)
-	if err := json.Unmarshal(rv.Files, &files); err != nil {
-		return fmt.Errorf("runtime files: %w", err)
-	}
-
-	abi, err := a.runCapture(meta, "pkg", "config", "abi")
-	if err != nil {
+	if err := progress.stage("Decode runtime definition", func() error {
+		for _, field := range []struct {
+			name   string
+			data   json.RawMessage
+			target any
+		}{
+			{"base_packages", rv.BasePackages, &base}, {"packages", rv.Packages, &pkgs}, {"setup_commands", rv.SetupCommands, &setup}, {"smoke_tests", rv.SmokeTests, &smoke}, {"files", rv.Files, &files},
+		} {
+			if len(strings.TrimSpace(string(field.data))) == 0 {
+				continue
+			}
+			if err := json.Unmarshal(field.data, field.target); err != nil {
+				return fmt.Errorf("decode %s: %w", field.name, err)
+			}
+		}
+		if len(base) == 0 {
+			return fmt.Errorf("base_packages must not be empty")
+		}
+		emit(fmt.Sprintf("Definition: %d base packages, %d ports packages, %d files, %d setup commands, %d smoke tests", len(base), len(pkgs), len(files), len(setup), len(smoke)))
+		return nil
+	}); err != nil {
 		return err
 	}
-	osv, _ := a.runCapture(meta, "uname", "-U")
-	pkg := []string{"--rootdir", root, "-o", "ABI=" + strings.TrimSpace(abi), "-o", "OSVERSION=" + strings.TrimSpace(osv)}
-
-	// pkg verifies signatures with keys inside the root.
-	if err := step("install", "-d", filepath.Join(root, "usr/share/keys")); err != nil {
-		return err
-	}
-	if err := step("sh", "-c", "cp -R /usr/share/keys/pkg* "+shellQuote(filepath.Join(root, "usr/share/keys"))+"/"); err != nil {
-		return err
-	}
-	if err := step("pkg", append(pkg, append([]string{"install", "-y", "--repository", "FreeBSD-base"}, base...)...)...); err != nil {
-		return err
-	}
-	if len(pkgs) > 0 {
-		if err := step("pkg", append(pkg, append([]string{"install", "-y", "--repository", "FreeBSD-ports"}, pkgs...)...)...); err != nil {
+	var root string
+	if err := progress.stage("Prepare ZFS template dataset", func() error {
+		emit("Checking for an interrupted build at " + ds)
+		if zfsExists(ds) {
+			emit("Removing the existing partial template before rebuilding")
+			if err := step("zfs", "destroy", "-r", ds); err != nil {
+				return err
+			}
+		}
+		if err := step("zfs", "create", "-p", ds); err != nil {
 			return err
 		}
-	}
-
-	if err := step("pw", "-R", root, "useradd", "svc", "-u", "1000", "-d", "/home/svc", "-s", "/usr/sbin/nologin", "-c", "angelcloud service"); err != nil {
-		return err
-	}
-	for _, d := range []string{"srv", "var/run", "tmp"} {
-		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+		mountpoint, err := a.runCapture(meta, "zfs", "get", "-H", "-o", "value", "mountpoint", ds)
+		if err != nil {
 			return err
 		}
-	}
-	if err := step("install", "-d", "-o", "1000", "-g", "1000", filepath.Join(root, "home/svc")); err != nil {
+		root = strings.TrimSpace(mountpoint)
+		if !filepath.IsAbs(root) {
+			return fmt.Errorf("dataset has no absolute mountpoint: %q", root)
+		}
+		emit("Template root: " + root)
+		return nil
+	}); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(root, "etc/resolv.conf"), []byte("nameserver "+jailResolver+"\n"), 0o644); err != nil {
-		return err
-	}
-	if err := installRuntimeFiles(root, files); err != nil {
-		return err
-	}
-
-	for _, c := range setup {
-		if err := step("chroot", root, "/bin/sh", "-c", c); err != nil {
+	var pkg []string
+	if err := progress.stage("Detect host ABI and OS version", func() error {
+		abi, err := a.runCapture(meta, "pkg", "config", "abi")
+		if err != nil {
 			return err
 		}
-	}
-
-	// Jails never run /etc/rc, which is what reads the extra directories ports list
-	// under /usr/local/libdata/ldconfig (LLVM, Perl, and so on).
-	if err := step("chroot", root, "/bin/sh", "-c", ldconfigScript); err != nil {
-		return err
-	}
-	if err := a.checkLibraries(meta, root); err != nil {
-		return err
-	}
-	for _, c := range smoke {
-		if err := step("chroot", root, "/bin/sh", "-c", c); err != nil {
-			return fmt.Errorf("smoke test %q: %w", c, err)
+		osv, err := a.runCapture(meta, "uname", "-U")
+		if err != nil {
+			return err
 		}
-	}
-	_ = os.RemoveAll(filepath.Join(root, "var/cache/pkg"))
-	_ = os.RemoveAll(filepath.Join(root, "var/db/pkg/repos"))
-
-	if err := step("zfs", "snapshot", snapshot); err != nil {
+		abi, osv = strings.TrimSpace(abi), strings.TrimSpace(osv)
+		if abi == "" || osv == "" {
+			return fmt.Errorf("empty host ABI or OS version")
+		}
+		emit(fmt.Sprintf("Package target: ABI=%s OSVERSION=%s", abi, osv))
+		pkg = []string{"--rootdir", root, "-o", "ABI=" + abi, "-o", "OSVERSION=" + osv}
+		return nil
+	}); err != nil {
 		return err
 	}
-	err = step("zfs", "set", "readonly=on", ds)
-	return err
+	if err := progress.stage("Install package trust keys", func() error {
+		if err := step("install", "-d", filepath.Join(root, "usr/share/keys")); err != nil {
+			return err
+		}
+		return step("sh", "-c", "cp -R /usr/share/keys/pkg* "+shellQuote(filepath.Join(root, "usr/share/keys"))+"/")
+	}); err != nil {
+		return err
+	}
+	if err := progress.stage("Install FreeBSD base packages", func() error {
+		emit(fmt.Sprintf("FreeBSD-base: %d requested packages: %s", len(base), strings.Join(base, ", ")))
+		return step("pkg", append(pkg, append([]string{"install", "-y", "--repository", "FreeBSD-base"}, base...)...)...)
+	}); err != nil {
+		return err
+	}
+	if err := progress.stage("Install FreeBSD ports packages", func() error {
+		if len(pkgs) == 0 {
+			emit("Skipped: no ports packages requested")
+			return nil
+		}
+		emit(fmt.Sprintf("FreeBSD-ports: %d requested packages: %s", len(pkgs), strings.Join(pkgs, ", ")))
+		return step("pkg", append(pkg, append([]string{"install", "-y", "--repository", "FreeBSD-ports"}, pkgs...)...)...)
+	}); err != nil {
+		return err
+	}
+	if err := progress.stage("Create svc account and template directories", func() error {
+		if err := step("pw", "-R", root, "useradd", "svc", "-u", "1000", "-d", "/home/svc", "-s", "/usr/sbin/nologin", "-c", "angelcloud service"); err != nil {
+			return err
+		}
+		for _, dir := range []string{"srv", "var/run", "tmp"} {
+			emit(fmt.Sprintf("Creating /%s mode=0755", dir))
+			if err := os.MkdirAll(filepath.Join(root, dir), 0755); err != nil {
+				return fmt.Errorf("create /%s: %w", dir, err)
+			}
+		}
+		if err := step("install", "-d", "-o", "1000", "-g", "1000", filepath.Join(root, "home/svc")); err != nil {
+			return err
+		}
+		emit(fmt.Sprintf("Writing /etc/resolv.conf mode=0644 resolver=%s", jailResolver))
+		return os.WriteFile(filepath.Join(root, "etc/resolv.conf"), []byte("nameserver "+jailResolver+"\n"), 0644)
+	}); err != nil {
+		return err
+	}
+	if err := progress.stage("Install runtime files and ownership", func() error {
+		if len(files) == 0 {
+			emit("Skipped: no runtime files requested")
+			return nil
+		}
+		return installRuntimeFilesLogged(root, files, emit)
+	}); err != nil {
+		return err
+	}
+	if err := progress.stage("Run setup commands", func() error {
+		if len(setup) == 0 {
+			emit("Skipped: no setup commands configured")
+			return nil
+		}
+		for i, script := range setup {
+			commandMeta := meta
+			commandMeta.CommandLabel = fmt.Sprintf("setup command %d/%d", i+1, len(setup))
+			if err := a.runStream(commandMeta, "chroot", root, "/bin/sh", "-c", script); err != nil {
+				return fmt.Errorf("setup command %d/%d: %w", i+1, len(setup), err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := progress.stage("Refresh linker hints and verify shared libraries", func() error {
+		if err := step("chroot", root, "/bin/sh", "-c", ldconfigScript); err != nil {
+			return err
+		}
+		return a.checkLibraries(meta, root)
+	}); err != nil {
+		return err
+	}
+	if err := progress.stage("Run smoke tests", func() error {
+		if len(smoke) == 0 {
+			emit("Skipped: no smoke tests configured")
+			return nil
+		}
+		for i, script := range smoke {
+			commandMeta := meta
+			commandMeta.CommandLabel = fmt.Sprintf("smoke test %d/%d", i+1, len(smoke))
+			if err := a.runStream(commandMeta, "chroot", root, "/bin/sh", "-c", script); err != nil {
+				return fmt.Errorf("smoke test %d/%d: %w", i+1, len(smoke), err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return progress.stage("Clean package caches and publish read-only snapshot", func() error {
+		for _, dir := range []string{"var/cache/pkg", "var/db/pkg/repos"} {
+			emit("Removing /" + dir)
+			if err := os.RemoveAll(filepath.Join(root, dir)); err != nil {
+				emit(fmt.Sprintf("WARNING: optional cache cleanup /%s: %s", dir, err))
+			}
+		}
+		if err := step("zfs", "snapshot", snapshot); err != nil {
+			return err
+		}
+		return step("zfs", "set", "readonly=on", ds)
+	})
 }
 
 // checkLibraries fails if any binary under /usr/local needs a library the template lacks.
 // Ports assume a full base system; the minimal jail set doesn't have everything.
 func (a *Agent) checkLibraries(meta buildLogMeta, root string) error {
-	if _, err := os.Stat(filepath.Join(root, "usr/local")); err != nil {
+	if _, err := os.Stat(filepath.Join(root, "usr/local")); os.IsNotExist(err) {
+		a.logs.writeText(meta, "Skipped shared-library scan: /usr/local does not exist")
 		return nil
+	} else if err != nil {
+		return fmt.Errorf("inspect /usr/local: %w", err)
 	}
-	out, _ := a.runCapture(meta, "chroot", root, "/bin/sh", "-c",
+	meta.CommandLabel = "shared-library dependency scan"
+	out, err := a.runCapture(meta, "chroot", root, "/bin/sh", "-c",
 		`find /usr/local -type f \( -perm -100 -o -name '*.so*' \) -exec ldd {} + 2>/dev/null | grep 'not found' | sort -u`)
+	if err != nil {
+		return fmt.Errorf("shared-library scan: %w", err)
+	}
 	if missing := strings.TrimSpace(out); missing != "" {
 		return fmt.Errorf("missing libraries:\n%s", missing)
 	}
+	a.logs.writeText(meta, "Shared-library scan passed: no missing dependencies found")
 	return nil
 }
 

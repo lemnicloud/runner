@@ -220,13 +220,24 @@ func TestRunCaptureReturnsTextAndQueuesIt(t *testing.T) {
 	if err != nil || strings.TrimSpace(out) != "hello" {
 		t.Fatalf("out=%q err=%v", out, err)
 	}
-	if len(l.queue) != 1 || l.queue[0].account != 0 {
-		t.Fatalf("queue = %+v", l.queue)
+	if len(l.queue) != 3 {
+		t.Fatalf("expected command start/output/completion, got %d records", len(l.queue))
 	}
-	var rec buildLogRecord
-	if err := json.Unmarshal(l.queue[0].line, &rec); err != nil || rec.Message != "hello" || rec.Source != "build" {
-		t.Fatalf("record = %+v %v", rec, err)
+	var messages []string
+	for _, queued := range l.queue {
+		var rec buildLogRecord
+		if err := json.Unmarshal(queued.line, &rec); err != nil {
+			t.Fatal(err)
+		}
+		if queued.account != 0 || rec.Source != "build" || rec.RuntimeVersionID != "rv" {
+			t.Fatal("runtime output routed incorrectly")
+		}
+		messages = append(messages, rec.Message)
 	}
+	if !strings.Contains(messages[0], "command START") || messages[1] != "hello" || !strings.Contains(messages[2], "command DONE") {
+		t.Fatalf("messages=%q", messages)
+	}
+
 }
 
 func TestEnqueueWithoutTenantDrops(t *testing.T) {

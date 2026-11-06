@@ -449,6 +449,7 @@ var errLogsRejected = errors.New("VictoriaLogs rejected the batch")
 // buildLogMeta is who a build line belongs to. AllowZero is only for runtime
 // template builds, which are operator output and go to VictoriaLogs account 0.
 type buildLogMeta struct {
+	CommandLabel     string
 	AccountID        int
 	AllowZero        bool
 	NamespaceID      string
@@ -559,6 +560,15 @@ func (a *Agent) runCapture(meta buildLogMeta, name string, args ...string) (stri
 }
 
 func (a *Agent) execLogged(meta buildLogMeta, keep *bytes.Buffer, name string, args ...string) error {
+	runtimeCommand := meta.AllowZero && meta.RuntimeVersionID != ""
+	display := runtimeCommandDisplay(name, args)
+	if meta.CommandLabel != "" {
+		display = meta.CommandLabel + ": " + display
+	}
+	started := time.Now()
+	if runtimeCommand && a != nil {
+		a.logs.writeText(meta, "command START: "+display)
+	}
 	cmd := exec.Command(name, args...)
 	out := &lineLog{emit: func(chunk string) {
 		if keep != nil {
@@ -571,7 +581,15 @@ func (a *Agent) execLogged(meta buildLogMeta, keep *bytes.Buffer, name string, a
 	cmd.Stdout, cmd.Stderr = out, out
 	err := cmd.Run()
 	out.flush()
-	return commandError(name, err)
+	result := commandError(name, err)
+	if runtimeCommand && a != nil {
+		if result != nil {
+			a.logs.writeText(meta, fmt.Sprintf("command FAILED after %s: %s: %s", time.Since(started).Round(time.Millisecond), display, result))
+		} else {
+			a.logs.writeText(meta, fmt.Sprintf("command DONE in %s: %s", time.Since(started).Round(time.Millisecond), display))
+		}
+	}
+	return result
 }
 
 func commandError(name string, err error) error {

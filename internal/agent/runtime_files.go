@@ -46,12 +46,19 @@ func runtimeOwnerID(root *os.Root, value string, group bool) (int, error) {
 }
 
 func installRuntimeFiles(directory string, files []api.RuntimeFile) error {
+	return installRuntimeFilesLogged(directory, files, nil)
+}
+
+func installRuntimeFilesLogged(directory string, files []api.RuntimeFile, emit func(string)) error {
 	root, err := os.OpenRoot(directory)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	for _, spec := range files {
+	for i, spec := range files {
+		if emit != nil {
+			emit(fmt.Sprintf("File %d/%d: path=%q bytes=%d", i+1, len(files), spec.Path, len(spec.Contents)))
+		}
 		user, group, err := api.ParseRuntimeOwner(spec.Owner)
 		if err != nil {
 			return fmt.Errorf("runtime file %q owner: %w", spec.Path, err)
@@ -60,20 +67,34 @@ func installRuntimeFiles(directory string, files []api.RuntimeFile) error {
 		if user != "" {
 			uid, err = runtimeOwnerID(root, user, false)
 			if err != nil {
-				return err
+				return fmt.Errorf("runtime file %q owner: %w", spec.Path, err)
 			}
 			gid, err = runtimeOwnerID(root, group, true)
 			if err != nil {
-				return err
+				return fmt.Errorf("runtime file %q group: %w", spec.Path, err)
 			}
 		}
 		mode, err := strconv.ParseUint(spec.Mode, 8, 32)
 		if err != nil {
 			mode = 0644
+			if emit != nil {
+				emit(fmt.Sprintf("File %d/%d: mode=%q is absent/invalid; using 0644", i+1, len(files), spec.Mode))
+			}
 		}
 		name := strings.TrimPrefix(path.Clean("/"+spec.Path), "/")
+		if emit != nil {
+			owner := "unchanged"
+			if user != "" {
+				groupID := "unchanged"
+				if gid >= 0 {
+					groupID = strconv.Itoa(gid)
+				}
+				owner = fmt.Sprintf("uid=%d gid=%s", uid, groupID)
+			}
+			emit(fmt.Sprintf("File %d/%d: install /%s mode=%04o owner=%s", i+1, len(files), name, mode, owner))
+		}
 		if err = root.MkdirAll(path.Dir(name), 0755); err != nil {
-			return err
+			return fmt.Errorf("runtime file %q parent directories: %w", spec.Path, err)
 		}
 		file, err := root.OpenFile(name, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, os.FileMode(mode))
 		if err != nil {
@@ -81,21 +102,27 @@ func installRuntimeFiles(directory string, files []api.RuntimeFile) error {
 		}
 		err = func() error {
 			if _, err := file.WriteString(spec.Contents); err != nil {
-				return err
+				return fmt.Errorf("write contents: %w", err)
 			}
 			if user != "" {
 				if err := file.Chown(uid, gid); err != nil {
-					return err
+					return fmt.Errorf("set ownership uid=%d gid=%d: %w", uid, gid, err)
 				}
 			}
-			return file.Chmod(os.FileMode(mode))
+			if err := file.Chmod(os.FileMode(mode)); err != nil {
+				return fmt.Errorf("set mode %04o: %w", mode, err)
+			}
+			return nil
 		}()
 		closeErr := file.Close()
 		if err != nil {
 			return fmt.Errorf("runtime file %q: %w", spec.Path, err)
 		}
 		if closeErr != nil {
-			return closeErr
+			return fmt.Errorf("runtime file %q close: %w", spec.Path, closeErr)
+		}
+		if emit != nil {
+			emit(fmt.Sprintf("File %d/%d: installed %q", i+1, len(files), spec.Path))
 		}
 	}
 	return nil
