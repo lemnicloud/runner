@@ -271,18 +271,81 @@ func TestNetworkCaps(t *testing.T) {
 	}
 
 	const ep, host, jailIP = "aj11", "100.96.1.22", "100.96.1.23"
-	plain := anchorRules(ep, host, jailIP, 3000, 0, 0)
+	plain := anchorRules(ep, host, jailIP, 3000, 0, 0, false)
 	if plain != "pass in quick on aj11a inet to any keep state\n"+
 		"pass out quick on aj11a inet proto tcp from 100.96.1.22 to 100.96.1.23 port 3000\n" {
 		t.Errorf("uncapped rules =\n%s", plain)
 	}
-	capped := anchorRules(ep, host, jailIP, 3000, 23, 24)
+	capped := anchorRules(ep, host, jailIP, 3000, 23, 24, false)
 	if !strings.Contains(capped, "keep state dnpipe (23, 24)\n") || !strings.Contains(capped, "port 3000 dnpipe (24, 23)\n") {
 		t.Errorf("capped rules =\n%s", capped)
 	}
-	worker := anchorRules(ep, host, jailIP, 0, 23, 24)
+	worker := anchorRules(ep, host, jailIP, 0, 23, 24, false)
 	if strings.Contains(worker, "pass out") || !strings.Contains(worker, "dnpipe (23, 24)") {
 		t.Errorf("worker rules =\n%s", worker)
+	}
+
+	// IPv6 egress shares the cell's pipes; the edge stays IPv4.
+	dual := anchorRules(ep, host, jailIP, 3000, 23, 24, true)
+	if dual != "pass in quick on aj11a inet to any keep state dnpipe (23, 24)\n"+
+		"pass in quick on aj11a inet6 to any keep state dnpipe (23, 24)\n"+
+		"pass out quick on aj11a inet proto tcp from 100.96.1.22 to 100.96.1.23 port 3000 dnpipe (24, 23)\n" {
+		t.Errorf("IPv6 rules =\n%s", dual)
+	}
+	if open6 := anchorRules(ep, host, jailIP, 0, 0, 0, true); open6 != "pass in quick on aj11a inet to any keep state\n"+
+		"pass in quick on aj11a inet6 to any keep state\n" {
+		t.Errorf("uncapped IPv6 rules =\n%s", open6)
+	}
+}
+
+func TestAddresses6(t *testing.T) {
+	for _, c := range []struct {
+		subnet     string
+		index      int
+		host, jail string
+	}{
+		{"100.96.1.0/24", 11, "fd00:b1e5:5ed:1::16", "fd00:b1e5:5ed:1::17"},
+		{"100.97.44.0/24", 126, "fd00:b1e5:5ed:12c::fc", "fd00:b1e5:5ed:12c::fd"}, // runner 300
+		{"100.127.255.0/24", 1, "fd00:b1e5:5ed:1fff::2", "fd00:b1e5:5ed:1fff::3"},
+	} {
+		host, jail, err := addresses6(c.subnet, c.index)
+		if err != nil || host != c.host || jail != c.jail {
+			t.Errorf("addresses6(%s, %d) = %s, %s, %v; want %s, %s", c.subnet, c.index, host, jail, err, c.host, c.jail)
+		}
+	}
+	for _, bad := range []string{"", "10.0.1.0/24", "100.128.0.0/24", "100.96.1.0/25", "fd00::/64"} {
+		if _, _, err := addresses6(bad, 1); err == nil {
+			t.Errorf("addresses6(%q) succeeded", bad)
+		}
+	}
+}
+
+func TestJailNetLines(t *testing.T) {
+	v4 := []string{
+		"ifconfig lo0 inet 127.0.0.1/8 up",
+		"ifconfig aj11b inet 100.96.1.23/31 up",
+		"route -q add default 100.96.1.22",
+	}
+	got, err := jailNetLines("100.96.1.0/24", 11, false)
+	if err != nil || !slices.Equal(got, v4) {
+		t.Errorf("IPv4 only = %q, %v", got, err)
+	}
+	got, err = jailNetLines("100.96.1.0/24", 11, true)
+	want := append(slices.Clone(v4),
+		"ifconfig aj11b inet6 fd00:b1e5:5ed:1::17/127 -ifdisabled -accept_rtadv no_dad",
+		"route -6 -q add default fd00:b1e5:5ed:1::16",
+		"ip6addrctl add ::1/128 50 0",
+		"ip6addrctl add ::/0 40 1",
+		"ip6addrctl add ::ffff:0.0.0.0/96 35 4",
+		"ip6addrctl add 2002::/16 30 2",
+		"ip6addrctl add 2001::/32 5 5",
+		"ip6addrctl add fc00::/7 3 13",
+		"ip6addrctl add ::/96 1 3",
+		"ip6addrctl add fec0::/10 1 11",
+		"ip6addrctl add 3ffe::/16 1 12",
+	)
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("with IPv6 = %q, %v", got, err)
 	}
 }
 

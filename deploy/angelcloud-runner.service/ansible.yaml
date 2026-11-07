@@ -15,6 +15,8 @@
     acr_zfs_mountpoint: /angelcloud
     acr_pf_conf: /data/etc/pf.conf
     acr_resolver: 100.96.0.53                          # the cells' DNS resolver, on lo1
+    acr_cells6: fd00:b1e5:5ed::/48                     # the cells' IPv6 prefix (NAT66); fixed, the same on every host
+    acr_ipv6: false                                    # outbound IPv6 for cells; needs a static global IPv6 address on the host
     acr_zfs_arc_max: ""                                # bytes; set to cap the ARC (cells' memory caps can add up to all of RAM, or more)
     acr_metrics_listen: 127.0.0.1:9101                 # Prometheus exporter (GET /metrics); "" turns it off
     # This host runs the backend on loopback, so the runner uses plaintext gRPC
@@ -377,6 +379,7 @@
         insertbefore: '^# filtering'
         block: |
           nat on $ext_if inet from 100.96.0.0/11 to any -> ($ext_if)
+          nat on $ext_if inet6 from {{ acr_cells6 }} to any -> ($ext_if)
         validate: /sbin/pfctl -nf %s
       register: acr_pf_nat
 
@@ -390,15 +393,45 @@
           # the cell resolver, nothing private (LAN, VPN, containers, other cells, the host).
           # Per-cell anchors, written by the runner, allow egress and the edge to the cell's port.
           block log on angel
+          # IPv6 neighbor discovery between a cell and its host side, both ways (pf filters NDP).
+          pass quick on angel inet6 proto icmp6 icmp6-type { neighbrsol, neighbradv } no state
           block in quick log on angel from urpf-failed
           pass in quick on angel proto { udp tcp } to {{ acr_resolver }} port 53
           block in quick log on angel to ($ext_if)
-          block in quick log on angel to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 }
+          block in quick log on angel to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, fc00::/7, fe80::/10, ff00::/8 }
           anchor "angel/*"
           # Cell-to-cell traffic inside a network crosses bridges in group "angelnet".
           pass quick on angelnet
         validate: /sbin/pfctl -nf %s
       register: acr_pf_cells
+
+    # --- IPv6 egress for cells (acr_ipv6) ---
+    # The pf lines above are the same either way; this turns on routing and the runner's setting.
+    # Turning acr_ipv6 off again leaves forwarding on: something else on the host may use it.
+    - name: Require a global IPv6 address for cells' egress
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.get('default_ipv6', {}).get('address', '') | length > 0
+          - not (ansible_facts['default_ipv6']['address'] | lower).startswith('fe80:')
+        fail_msg: >-
+          acr_ipv6 needs an IPv6 default route and a static global IPv6 address on the
+          outbound interface (cells' IPv6 traffic is NATed to it). Configure one, or set acr_ipv6 to false.
+      when: acr_ipv6 | bool
+
+    - name: Route IPv6 at boot
+      community.general.sysrc:
+        name: ipv6_gateway_enable
+        value: "YES"
+      when: acr_ipv6 | bool
+
+    - name: Route IPv6 now
+      ansible.builtin.shell: |
+        [ "$(sysctl -n net.inet6.ip6.forwarding)" = 1 ] && exit 0
+        sysctl net.inet6.ip6.forwarding=1 >/dev/null && exit 99
+      register: acr_ip6_forwarding
+      changed_when: acr_ip6_forwarding.rc == 99
+      failed_when: acr_ip6_forwarding.rc not in [0, 99]
+      when: acr_ipv6 | bool
 
     # --- Runner ---
     - name: Check registration
@@ -434,6 +467,7 @@
           state_file: "{{ acr_root }}/data/runner.state"
           zfs_prefix: "{{ acr_zfs_dataset }}"
           private_address: "{{ acr_private_address }}"
+          ipv6: "{{ acr_ipv6 | bool }}"
           dns_conf_file: "{{ acr_conf }}/unbound/angel-networks.conf"
           dns_control: "{{ acr_root }}/bin/unbound-control"
           jail_conf_dir: "{{ acr_root }}/jails"

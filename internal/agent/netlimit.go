@@ -46,13 +46,22 @@ func pipeConfig(pipe, mbit int) []string {
 // anchorRules is one jail's pf anchor. upPipe and downPipe are 0 when the tier sets
 // no network cap. With state, the first pipe takes packets in the rule's direction
 // and the second takes the replies, so a cell's own connections are (up, down) and
-// the load balancer's connection to its port is (down, up).
-func anchorRules(ep, hostIP, jailIP string, port, upPipe, downPipe int) string {
-	in := fmt.Sprintf("pass in quick on %sa inet to any keep state", ep)
-	if upPipe > 0 {
-		in += fmt.Sprintf(" dnpipe (%d, %d)", upPipe, downPipe)
+// the load balancer's connection to its port is (down, up). With ipv6, the cell's IPv6
+// connections go through the same pipes, so one cap covers both families. The load
+// balancer reaches cells over IPv4 only.
+func anchorRules(ep, hostIP, jailIP string, port, upPipe, downPipe int, ipv6 bool) string {
+	families := []string{"inet"}
+	if ipv6 {
+		families = append(families, "inet6")
 	}
-	rules := in + "\n"
+	rules := ""
+	for _, af := range families {
+		in := fmt.Sprintf("pass in quick on %sa %s to any keep state", ep, af)
+		if upPipe > 0 {
+			in += fmt.Sprintf(" dnpipe (%d, %d)", upPipe, downPipe)
+		}
+		rules += in + "\n"
+	}
 	if port > 0 {
 		out := fmt.Sprintf("pass out quick on %sa inet proto tcp from %s to %s port %d", ep, hostIP, jailIP, port)
 		if upPipe > 0 {

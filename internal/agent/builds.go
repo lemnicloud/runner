@@ -122,16 +122,14 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	hostIP, jailIP := addresses(subnet, index)
 	ep := epair(index)
+	netLines, err := jailNetLines(subnet, index, a.cfg.IPv6)
+	if err != nil {
+		return err
+	}
 	files := map[string]string{
 		"build.sh": rel.BuildScript + "\n",
-		"net.sh": strings.Join([]string{
-			"set -e",
-			"ifconfig lo0 inet 127.0.0.1/8 up",
-			fmt.Sprintf("ifconfig %sb inet %s/31 up", ep, jailIP),
-			"route -q add default " + hostIP,
-		}, "\n") + "\n",
+		"net.sh":   strings.Join(append([]string{"set -e"}, netLines...), "\n") + "\n",
 	}
 	for f, body := range files {
 		if err := os.WriteFile(filepath.Join(dir, f), []byte(body), 0o644); err != nil {
@@ -185,7 +183,7 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 		return err
 	}
 	up, down := netBandwidth(rel.BuildResources)
-	if err := platformLink(subnet, index, name, 0, up, down); err != nil {
+	if err := platformLink(subnet, index, name, 0, up, down, a.cfg.IPv6); err != nil {
 		return err
 	}
 	if _, err := run("jail", "-f", conf, "-c", name); err != nil {

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -206,7 +207,6 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 	}
 	lc.Generation++
 	id, name := cell.ID, jailName(cell.ID, lc.Generation)
-	hostIP, jailIP := addresses(snap.Runner.JailSubnet, lc.Index)
 	ep := epair(lc.Index)
 	_, templateSnap := a.templateDataset(rv)
 
@@ -256,19 +256,19 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 		networkUp = fmt.Sprintf("ifconfig %sb inet %s/%d mtu %d up", netEpair(lc.Index), n.Address, n.Bits, networkMTU)
 		networkConf = fmt.Sprintf("\tvnet.interface += \"%sb\";\n\texec.poststop += \"/sbin/ifconfig %sa destroy\";\n", netEpair(lc.Index), netEpair(lc.Index))
 	}
+	netLines, err := jailNetLines(snap.Runner.JailSubnet, lc.Index, a.cfg.IPv6)
+	if err != nil {
+		return err
+	}
 	files := map[string]string{
-		"start.sh": strings.Join([]string{
-			"set -e",
-			"ifconfig lo0 inet 127.0.0.1/8 up",
-			fmt.Sprintf("ifconfig %sb inet %s/31 up", ep, jailIP),
-			"route -q add default " + hostIP,
+		"start.sh": strings.Join(slices.Concat([]string{"set -e"}, netLines, []string{
 			networkUp,
 			ldconfigScript,
 			"unset TERM",
 			"exec /usr/sbin/daemon -f -r -R 2 -S -m 3 -l local0 -s info -T angel-workload -u svc -t cell-" + id +
 				" -P /var/run/svc.pid -p /var/run/svc.child.pid" +
 				" /bin/sh -c " + shellQuote(command),
-		}, "\n") + "\n",
+		}), "\n") + "\n",
 		"stop.sh": `pid=$(cat /var/run/svc.pid 2>/dev/null) || exit 0
 kill -TERM "$pid" 2>/dev/null || exit 0
 i=0
@@ -335,7 +335,7 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 	}
 
 	up, down := netBandwidth(cell.PlacedResources)
-	if err := platformLink(snap.Runner.JailSubnet, lc.Index, name, cell.Port, up, down); err != nil {
+	if err := platformLink(snap.Runner.JailSubnet, lc.Index, name, cell.Port, up, down, a.cfg.IPv6); err != nil {
 		return err
 	}
 	if cell.Network != nil {
@@ -417,10 +417,18 @@ func rctlRules(raw json.RawMessage) []string {
 // only lets it out, and the edge (the host) in to its port when it has one. upMbit and
 // downMbit are the tier's hard caps in Mbit/s; 0 is unlimited. When either is set, the
 // anchor sends that traffic through the jail's dummynet pipes. Private networks are a
-// different interface and aren't capped.
-func platformLink(subnet string, index int, jail string, port, upMbit, downMbit int) error {
+// different interface and aren't capped. With ipv6, the link also gets the jail's /127
+// (see ipv6.go), and the anchor lets its IPv6 traffic out through the same pipes.
+func platformLink(subnet string, index int, jail string, port, upMbit, downMbit int, ipv6 bool) error {
 	ep := epair(index)
 	hostIP, jailIP := addresses(subnet, index)
+	host6 := ""
+	if ipv6 {
+		var err error
+		if host6, _, err = addresses6(subnet, index); err != nil {
+			return err
+		}
+	}
 	if _, err := run("ifconfig", ep+"a"); err == nil {
 		_, _ = run("ifconfig", ep+"a", "destroy")
 	}
@@ -438,6 +446,11 @@ func platformLink(subnet string, index int, jail string, port, upMbit, downMbit 
 	if _, err := run("ifconfig", ep+"a", "inet", hostIP+"/31", "group", "angel", "up"); err != nil {
 		return err
 	}
+	if ipv6 {
+		if _, err := run("ifconfig", ep+"a", "inet6", host6+"/127", "-ifdisabled", "no_dad"); err != nil {
+			return err
+		}
+	}
 	upPipe, downPipe := 0, 0
 	if upMbit > 0 || downMbit > 0 {
 		if err := configurePipes(index, upMbit, downMbit); err != nil {
@@ -445,7 +458,7 @@ func platformLink(subnet string, index int, jail string, port, upMbit, downMbit 
 		}
 		upPipe, downPipe = pipesFor(index)
 	}
-	if _, err := runInput(anchorRules(ep, hostIP, jailIP, port, upPipe, downPipe), "pfctl", "-a", "angel/"+jail, "-f", "-"); err != nil {
+	if _, err := runInput(anchorRules(ep, hostIP, jailIP, port, upPipe, downPipe, ipv6), "pfctl", "-a", "angel/"+jail, "-f", "-"); err != nil {
 		if upPipe > 0 {
 			deletePipes(index)
 		}

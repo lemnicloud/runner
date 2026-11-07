@@ -8,6 +8,13 @@ package agent
 // It makes a throwaway VNET jail on an unused index, links it with platformLink (the
 // same anchor and pipes a cell gets), and measures each direction through the load
 // balancer path (host to jail) and through the internet (jail out through NAT).
+//
+// With NETTEST_IPV6=1 (the host needs a global IPv6 address and IPv6 forwarding), the jail
+// also gets its /127 and TestNetCapsOnHost measures IPv6 downloads, alone and alongside
+// IPv4, against the same caps. TestIPv6OnHost checks IPv6 egress and isolation:
+//   NETTEST_HOST=1 NETTEST_IPV6=1 ./agent.test -test.run TestIPv6OnHost -test.v
+// On a host without IPv6 to the internet, NETTEST_UPSTREAM6=[addr]:port names a stand-in
+// running TestNetServe: the jail's IPv6 traffic goes there instead of the internet.
 
 import (
 	"bufio"
@@ -20,6 +27,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -106,6 +114,10 @@ func TestNetServe(t *testing.T) {
 	mux.HandleFunc("/sink", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 	})
+	mux.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) {
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		fmt.Fprintln(w, host)
+	})
 	_ = http.ListenAndServe(addr, mux)
 }
 
@@ -119,9 +131,46 @@ func TestNetClient(t *testing.T) {
 	res := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, "100.96.0.53:53")
 	}}
-	c := &http.Client{Transport: &http.Transport{DialContext: (&net.Dialer{Resolver: res}).DialContext}}
+	dialer := &net.Dialer{Resolver: res}
+	c := &http.Client{Transport: &http.Transport{DialContext: dialer.DialContext}}
+	c6 := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return dialer.DialContext(ctx, "tcp6", addr)
+	}}}
+	whoami6, source6 := "https://api6.ipify.org", "https://speed.cloudflare.com/__down?bytes=50000000"
+	if up := os.Getenv("NETTEST_UPSTREAM6"); up != "" {
+		whoami6, source6 = "http://"+up+"/whoami", "http://"+up+"/source"
+	}
 	var rate float64
 	switch mode {
+	case "whoami6": // the address the internet sees for an IPv6 connection
+		resp, err := c6.Get(whoami6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		fmt.Printf("RESULT %s\n", strings.TrimSpace(string(body)))
+		return
+	case "dial": // NETTEST_DIAL=[addr]:port, optionally from NETTEST_FROM: prints ok or blocked
+		d := &net.Dialer{Timeout: 3 * time.Second}
+		if from := os.Getenv("NETTEST_FROM"); from != "" {
+			d.LocalAddr = &net.TCPAddr{IP: net.ParseIP(from)}
+		}
+		result := "ok"
+		if conn, err := d.Dial("tcp", os.Getenv("NETTEST_DIAL")); err != nil {
+			result = "blocked"
+		} else {
+			conn.Close()
+		}
+		fmt.Printf("RESULT %s\n", result)
+		return
+	case "down6":
+		resp, err := c6.Get(source6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rate = readWindow(resp.Body)
+		resp.Body.Close()
 	case "down":
 		resp, err := c.Get("https://speed.cloudflare.com/__down?bytes=50000000")
 		if err != nil {
@@ -151,19 +200,47 @@ func sh(t *testing.T, name string, args ...string) string {
 
 func inJail(t *testing.T, env ...string) float64 {
 	t.Helper()
+	r := inJailResult(t, env...)
+	if r == "" {
+		return -1
+	}
+	v, _ := strconv.ParseFloat(r, 64)
+	return v
+}
+
+// inJailResult runs TestNetClient inside the jail and returns what it printed after RESULT.
+func inJailResult(t *testing.T, env ...string) string {
+	t.Helper()
 	self, _ := os.Executable()
 	args := append([]string{ntJail, "env"}, env...)
+	if up := os.Getenv("NETTEST_UPSTREAM6"); up != "" {
+		args = append(args, "NETTEST_UPSTREAM6="+up)
+	}
 	args = append(args, self, "-test.run", "^TestNetClient$")
 	out, err := exec.Command("jexec", args...).CombinedOutput()
 	sc := bufio.NewScanner(strings.NewReader(string(out)))
 	for sc.Scan() {
 		if f := strings.Fields(sc.Text()); len(f) == 2 && f[0] == "RESULT" {
-			v, _ := strconv.ParseFloat(f[1], 64)
-			return v
+			return f[1]
 		}
 	}
 	t.Logf("client output: %s %v", out, err)
-	return -1
+	return ""
+}
+
+// ntStartJail links the test jail with platformLink and sets it up with jailNetLines: the
+// same interfaces, anchor and pipes a cell gets.
+func ntStartJail(t *testing.T, up, down int, ipv6 bool) {
+	t.Helper()
+	if err := platformLink(ntSubnet, ntIndex, ntJail, ntPort, up, down, ipv6); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, "jail", "-c", "name="+ntJail, "path=/", "host.hostname="+ntJail, "vnet", "vnet.interface="+epair(ntIndex)+"b", "persist")
+	lines, err := jailNetLines(ntSubnet, ntIndex, ipv6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh(t, "jexec", ntJail, "/bin/sh", "-ec", strings.Join(lines, "\n"))
 }
 
 func ntTeardown() {
@@ -178,7 +255,8 @@ func TestNetCapsOnHost(t *testing.T) {
 		t.Skip("set NETTEST_HOST=1 on a runner host, as root")
 	}
 	self, _ := os.Executable()
-	hostIP, jailIP := addresses(ntSubnet, ntIndex)
+	_, jailIP := addresses(ntSubnet, ntIndex)
+	ipv6 := os.Getenv("NETTEST_IPV6") != ""
 	ntTeardown()
 	t.Cleanup(ntTeardown)
 
@@ -202,13 +280,7 @@ func TestNetCapsOnHost(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if err := platformLink(ntSubnet, ntIndex, ntJail, ntPort, c.up, c.down); err != nil {
-				t.Fatal(err)
-			}
-			sh(t, "jail", "-c", "name="+ntJail, "path=/", "host.hostname="+ntJail, "vnet", "vnet.interface="+epair(ntIndex)+"b", "persist")
-			sh(t, "jexec", ntJail, "ifconfig", "lo0", "inet", "127.0.0.1/8", "up")
-			sh(t, "jexec", ntJail, "ifconfig", epair(ntIndex)+"b", "inet", jailIP+"/31", "up")
-			sh(t, "jexec", ntJail, "route", "-q", "add", "default", hostIP)
+			ntStartJail(t, c.up, c.down, ipv6)
 			t.Logf("anchor:\n%s", sh(t, "pfctl", "-a", "angel/"+ntJail, "-sr"))
 			t.Logf("pipes:\n%s", strings.TrimSpace(sh(t, "dnctl", "pipe", "show")))
 
@@ -250,6 +322,19 @@ func TestNetCapsOnHost(t *testing.T) {
 			t.Logf("  uploaded through the load balancer (cell receives, down): %7.1f Mbit/s", lbUploaded)
 			t.Logf("  downloaded from the internet (cell receives, down):    %7.1f Mbit/s", netDown)
 			t.Logf("  uploaded to the internet (cell sends, up):             %7.1f Mbit/s", netUp)
+			if ipv6 {
+				// One cap covers both families: alone, IPv6 gets the whole cap; alongside IPv4,
+				// the two add up to it.
+				netDown6 := inJail(t, "NETTEST_CLIENT=down6")
+				var both4, both6 float64
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() { defer wg.Done(); both4 = inJail(t, "NETTEST_CLIENT=down") }()
+				go func() { defer wg.Done(); both6 = inJail(t, "NETTEST_CLIENT=down6") }()
+				wg.Wait()
+				t.Logf("  downloaded over IPv6 (cell receives, down):            %7.1f Mbit/s", netDown6)
+				t.Logf("  IPv4 and IPv6 at once (cell receives, down):           %7.1f + %.1f = %.1f Mbit/s", both4, both6, both4+both6)
+			}
 			if c.up > 0 || c.down > 0 {
 				t.Logf("pipes after:\n%s", strings.TrimSpace(sh(t, "dnctl", "pipe", "show")))
 			}
@@ -261,6 +346,147 @@ func TestNetCapsOnHost(t *testing.T) {
 				if strings.Contains(left, fmt.Sprintf("%05d:", p)) {
 					t.Errorf("pipe %d is still there after teardown:\n%s", p, left)
 				}
+			}
+		})
+	}
+}
+
+// hostIPv6 is the host's global IPv6 address on the interface with the IPv6 default route:
+// the address cells' IPv6 traffic is NATed to.
+func hostIPv6(t *testing.T) string {
+	t.Helper()
+	ifname := ""
+	for _, line := range strings.Split(sh(t, "route", "-n", "get", "-inet6", "default"), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), ":"); ok && k == "interface" {
+			ifname = strings.TrimSpace(v)
+		}
+	}
+	if ifname == "" {
+		t.Fatal("no IPv6 default route")
+	}
+	for _, line := range strings.Split(sh(t, "ifconfig", ifname, "inet6"), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || f[0] != "inet6" || strings.Contains(line, "temporary") || strings.Contains(line, "deprecated") {
+			continue
+		}
+		if ip := net.ParseIP(f[1]); ip != nil && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+			return ip.String()
+		}
+	}
+	t.Fatalf("no global IPv6 address on %s", ifname)
+	return ""
+}
+
+func TestIPv6OnHost(t *testing.T) {
+	if os.Getenv("NETTEST_HOST") == "" || os.Getenv("NETTEST_IPV6") == "" {
+		t.Skip("set NETTEST_HOST=1 NETTEST_IPV6=1 on a runner host with IPv6, as root")
+	}
+	if err := requireIPv6Forwarding(); err != nil {
+		t.Fatal(err)
+	}
+	public := hostIPv6(t)
+	host6, jail6, err := addresses6(ntSubnet, ntIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ntTeardown()
+	t.Cleanup(ntTeardown)
+	ntStartJail(t, 0, 0, true)
+	t.Logf("anchor:\n%s", sh(t, "pfctl", "-a", "angel/"+ntJail, "-sr"))
+	t.Logf("NAT:\n%s", sh(t, "pfctl", "-s", "nat"))
+	policy := sh(t, "jexec", ntJail, "ip6addrctl", "show")
+	t.Logf("address selection policy in the jail:\n%s", policy)
+	if !strings.Contains(policy, "fc00::/7") {
+		t.Error("the jail has no address selection policy")
+	}
+
+	// The platform addresses are usable at once (no duplicate address detection), and the
+	// host side isn't claimed as the /127's subnet-router anycast address. The kernel's own
+	// fe80:: link-local address may still be tentative; nothing uses it.
+	for _, side := range []struct{ name, out, addr string }{
+		{"jail side", sh(t, "jexec", ntJail, "ifconfig", epair(ntIndex)+"b", "inet6"), jail6},
+		{"host side", sh(t, "ifconfig", epair(ntIndex)+"a", "inet6"), host6},
+	} {
+		t.Logf("%s:\n%s", side.name, side.out)
+		found := false
+		for _, line := range strings.Split(side.out, "\n") {
+			if f := strings.Fields(line); len(f) >= 2 && f[0] == "inet6" && f[1] == side.addr {
+				found = true
+				for _, bad := range []string{"tentative", "duplicated", "anycast", "detached"} {
+					if strings.Contains(line, bad) {
+						t.Errorf("%s: %s is %s", side.name, side.addr, bad)
+					}
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s has no %s", side.name, side.addr)
+		}
+	}
+
+	// The exporter's cell network counters read the epair's interface counters, which count
+	// IPv6 too: the host side sends what the cell receives.
+	t.Run("IPv6 traffic is counted", func(t *testing.T) {
+		before, err := interfaceBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rate := inJail(t, "NETTEST_CLIENT=down6")
+		after, err := interfaceBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := after[epair(ntIndex)+"a"].out - before[epair(ntIndex)+"a"].out
+		t.Logf("downloaded over IPv6 at %.1f Mbit/s; the cell's receive counter went up %d bytes", rate, got)
+		if rate <= 0 || got < 1<<20 {
+			t.Errorf("counter went up %d bytes for an IPv6 download at %.1f Mbit/s", got, rate)
+		}
+	})
+
+	t.Run("egress is NATed to the host's address", func(t *testing.T) {
+		if got := inJailResult(t, "NETTEST_CLIENT=whoami6"); got != public {
+			t.Errorf("the internet sees %q, want the host's %s", got, public)
+		}
+	})
+
+	// Something listening on the host, on every address: a cell must reach none of them.
+	ln, err := net.Listen("tcp6", "[::]:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+	internet := "[2606:4700:4700::1111]:443"
+	if up := os.Getenv("NETTEST_UPSTREAM6"); up != "" {
+		internet = up
+	}
+	for _, c := range []struct{ name, dial, from, want string }{
+		{"the internet", internet, "", "ok"},
+		{"the host's public address", "[" + public + "]:" + port, "", "blocked"},
+		{"the host side of the link", "[" + host6 + "]:" + port, "", "blocked"},
+		{"another cell's address", "[" + platformPrefix6 + ":1::3]:" + port, "", "blocked"},
+		{"a spoofed source", internet, platformPrefix6 + ":1::99", "blocked"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.from != "" {
+				sh(t, "jexec", ntJail, "ifconfig", epair(ntIndex)+"b", "inet6", c.from+"/128", "alias", "no_dad")
+				defer func() { _, _ = run("jexec", ntJail, "ifconfig", epair(ntIndex)+"b", "inet6", c.from, "-alias") }()
+			}
+			env := []string{"NETTEST_CLIENT=dial", "NETTEST_DIAL=" + c.dial}
+			if c.from != "" {
+				env = append(env, "NETTEST_FROM="+c.from)
+			}
+			if got := inJailResult(t, env...); got != c.want {
+				t.Errorf("from %s to %s: %s, want %s", jail6, c.dial, got, c.want)
 			}
 		})
 	}

@@ -79,6 +79,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	if err := requireResourceHiding(); err != nil {
 		return err
 	}
+	if a.cfg.IPv6 {
+		if err := requireIPv6Forwarding(); err != nil {
+			return err
+		}
+	}
 	if a.cfg.GRPCTarget == "" {
 		return errors.New("grpc_target is required")
 	}

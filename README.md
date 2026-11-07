@@ -8,7 +8,7 @@ Design docs live in the `docs` repository.
 
 An admin prepares each host once; after that the runner manages everything per cell. The files referenced here are in [`etc/`](etc). Requires FreeBSD 15 with ZFS.
 
-On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use [`deploy/angelcloud-runner.service/`](deploy/angelcloud-runner.service/ansible.yaml) instead of the steps below. Copy the folder there, add the binary to `bin/` and the pool's join token to `join-token` (`0600`), and run its `ansible.yaml`. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, the `unbound` package as the cells' resolver (the host's own DNS is untouched), the ZFS dataset (mounted at `/angelcloud`), the pf blocks (checked with `pfctl -n` but not loaded: reloading pf also resets tables defined in `pf.conf`, so you pick the moment), and the `angelcloud_runner` service. It also writes `dummynet_load="YES"` to `/boot/loader.conf` and loads dummynet immediately, so per-cell network caps survive a reboot without one now. Runner process logs go to `/data/log/angelcloud/`; service logs go directly from in-memory Unix sockets to VictoriaLogs.
+On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use [`deploy/angelcloud-runner.service/`](deploy/angelcloud-runner.service/ansible.yaml) instead of the steps below. Copy the folder there, add the binary to `bin/` and the pool's join token to `join-token` (`0600`), and run its `ansible.yaml`. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, the `unbound` package as the cells' resolver (the host's own DNS is untouched), the ZFS dataset (mounted at `/angelcloud`), the pf blocks (checked with `pfctl -n` but not loaded: reloading pf also resets tables defined in `pf.conf`, so you pick the moment), and the `angelcloud_runner` service. It also writes `dummynet_load="YES"` to `/boot/loader.conf` and loads dummynet immediately, so per-cell network caps survive a reboot without one now. With `acr_ipv6: true` (off by default), it also checks the host has a global IPv6 address, turns on IPv6 forwarding (now and at boot), and sets `ipv6` in `runner.json`, so cells get outbound IPv6. Its pf blocks carry the IPv6 lines either way. Runner process logs go to `/data/log/angelcloud/`; service logs go directly from in-memory Unix sockets to VictoriaLogs.
 
 The playbook also builds and loads `mac_angelcloud`, a non-unloadable FreeBSD MAC policy that lets cells inspect CPU identity, count, nominal capacity, topology and time counters while denying host load averages, dynamic CPU telemetry, RAM, ZFS ARC and swap sysctls. CPU time counters remain readable because Node-compatible `os.cpus()` implementations require them even when callers only access the CPU model. Current frequency, temperature and C-state usage remain hidden. The policy also hides filesystem statistics for the jail root, release and runtime mounts; only attached customer volumes below `/srv` remain visible to `df` and `statfs`. It downloads the matching release's `src.txz`, verifies it against the FreeBSD release `MANIFEST`, installs the module in `/boot/modules`, and loads it at boot. The runner fails closed when the module is absent or its policy version is wrong. A policy update needs a maintenance reboot because the active policy is intentionally not unloadable.
 
@@ -33,6 +33,7 @@ The policy cannot be replaced while loaded. Use a maintenance window for each ru
 | `credentials_file`, `state_file` | `/var/db/angelcloud/runner.cred`, `.state` | |
 | `zfs_prefix` | `zroot/angelcloud` | |
 | `private_address` | | |
+| `ipv6` | false | Outbound IPv6 for cells and builds through NAT66 (`fd00:b1e5:5ed::/48`). The runner won't start with it on unless `net.inet6.ip6.forwarding` is `1`. Running cells get it at their next start |
 | `dns_conf_file`, `dns_control` | `/var/unbound/conf.d/angel-networks.conf`, `local-unbound-control` | Networks' private DNS: the file the runner writes, and the command it runs with `reload` |
 | `jail_conf_dir` | `/var/db/angel/jails` | Generated `jail.conf`, fstab and rctl files per cell. Set it before the first cell starts: stopping a cell reads its config from here |
 | `metrics_listen` | (off) | Address of the Prometheus exporter, for example `127.0.0.1:9101`. Serves `GET /metrics` (see below) |
@@ -71,6 +72,14 @@ cat etc/devfs.rules >> /etc/devfs.rules
 ```
 
 [`etc/pf.conf`](etc/pf.conf) is the whole firewall. Set `ext_if` to the host's outbound interface; nothing else in it is host-specific. To also record blocked packets, set `pflog_enable=YES`.
+
+For outbound IPv6 from cells, give `ext_if` a static global IPv6 address (not a SLAAC temporary one: cells' traffic is NATed to it), then:
+
+```sh
+sysrc ipv6_gateway_enable=YES && sysctl net.inet6.ip6.forwarding=1
+```
+
+and set `"ipv6": true` in `runner.json`. `pf.conf` already has the IPv6 rules; they match nothing until then.
 
 ### 3. Cell DNS resolver
 
