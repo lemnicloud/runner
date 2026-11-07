@@ -27,11 +27,11 @@ func (a *Agent) volumeDataset(namespaceID, volumeID string) string {
 func (a *Agent) reconcileVolumes(ctx context.Context, snap *api.WatchResponse) {
 	for _, v := range snap.Volumes {
 		lock := a.volumeFileLock(v.ID)
-		if !lock.TryLock() {
+		if !lock.tryLock() {
 			continue
 		}
 		a.reconcileVolume(ctx, v)
-		lock.Unlock()
+		lock.unlock(true)
 	}
 }
 
@@ -69,11 +69,10 @@ func (a *Agent) reconcileVolume(ctx context.Context, v api.Volume) {
 		}
 	}
 	if status.Status == "ready" {
-		if dir, err := zfsMountpoint(ds); err == nil {
-			if fs, err := openVolumeFS(dir, svcUID); err == nil {
-				fs.sweepMultipart(ctx)
-				fs.root.Close()
-			}
+		if root, err := a.openVolumeRoot(ds); err == nil {
+			fs := &volumeFS{root: root, uid: svcUID}
+			fs.sweepMultipart(ctx)
+			root.Close()
 		}
 	}
 	if prev, ok := a.reportedVolumes[v.ID]; !ok || prev != status {

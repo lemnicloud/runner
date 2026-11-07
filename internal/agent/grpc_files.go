@@ -162,23 +162,29 @@ func (a *Agent) grpcDownload(ctx context.Context, offer api.FileOffer, op *runne
 			RequestId: op.GetRequestId(), Ok: false, Reason: runnerv1.ErrorReason_ERROR_REASON_FAILED_PRECONDITION, Message: resp.Error,
 		}}})
 	}
+	// The volume lock is held only to open the file. The open file keeps its contents while it
+	// streams, even if it is replaced or deleted meanwhile, so a long download doesn't hold up
+	// writes to the volume.
 	fs, release, err := a.prepareVolume(ctx, offer, lockShared)
 	if err != nil {
 		fail(err)
 		return
 	}
-	defer release()
 	file, err := fs.openRange(offer.Request)
 	if err != nil {
+		release()
 		fail(err)
 		return
 	}
 	defer file.Close()
 	stat, err := file.Stat()
 	if err != nil {
+		release()
 		fail(err)
 		return
 	}
+	release()
+	etag, _ := openFileETag(file)
 	client := a.dataClient()
 	if client == nil {
 		return
@@ -193,7 +199,6 @@ func (a *Agent) grpcDownload(ctx context.Context, offer api.FileOffer, op *runne
 	if _, err := stream.Recv(); err != nil {
 		return
 	}
-	etag, _ := fs.fileETag(offer.Request.Path)
 	total := stat.Size()
 	size := downloadSize(total, offer.Request.Offset, offer.Request.Length)
 	if err := stream.Send(&runnerv1.TransferRunner{Body: &runnerv1.TransferRunner_Header{Header: &runnerv1.TransferHeader{Size: size, Etag: etag, Total: &total}}}); err != nil {

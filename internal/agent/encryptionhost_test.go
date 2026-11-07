@@ -105,6 +105,15 @@ func TestEncryptionOnHost(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "data.txt"), []byte(secretMarker), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		// The checked open finds the dataset, and remembers its path.
+		vroot, err := a.openVolumeRoot(vol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vroot.Close()
+		if got, ok := a.mountpoints.Load(vol); !ok || got != dir {
+			t.Fatalf("remembered mountpoint %v %v, want %s", got, ok, dir)
+		}
 		// A resize works as before.
 		if err := ensureVolume(vol, 128); err != nil {
 			t.Fatal(err)
@@ -117,6 +126,17 @@ func TestEncryptionOnHost(t *testing.T) {
 		lock(t, root)
 		if _, err := zfsMountpoint(vol); !errors.Is(err, errNotMounted) {
 			t.Fatalf("zfsMountpoint: %v", err)
+		}
+		// The remembered path now leads to the parent dataset's empty mountpoint directory,
+		// or nowhere. Either way the checked open refuses it.
+		if _, err := a.openVolumeRoot(vol); !errors.Is(err, errNotMounted) {
+			t.Fatalf("openVolumeRoot of a locked volume: %v", err)
+		}
+		if err := os.MkdirAll(dir, 0o755); err == nil {
+			a.mountpoints.Store(vol, dir)
+			if _, err := a.openVolumeRoot(vol); !errors.Is(err, errNotMounted) {
+				t.Fatalf("openVolumeRoot through the parent's directory: %v", err)
+			}
 		}
 		repo := t.TempDir()
 		_, err := a.volumeMounts(api.Cell{Volumes: []api.CellVolume{{ID: "vol1", NamespaceID: "ns1", Path: "data"}}}, repo, "/jail")

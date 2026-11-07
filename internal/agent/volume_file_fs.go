@@ -414,7 +414,6 @@ func (f *volumeFS) write(ctx context.Context, p string, r io.Reader, replace boo
 		return e
 	}
 	defer d.Close()
-	mode := os.FileMode(0644)
 	s, e := statAt(d, n)
 	exists := e == nil
 	if e != nil && !errors.Is(e, os.ErrNotExist) {
@@ -427,7 +426,6 @@ func (f *volumeFS) write(ctx context.Context, p string, r io.Reader, replace boo
 		if s.Mode&unix.S_IFMT != unix.S_IFREG {
 			return failFile(400, "Only regular files can be overwritten.")
 		}
-		mode = os.FileMode(s.Mode & 0777)
 	}
 	if expected != "" {
 		file, e := regularAt(d, n)
@@ -443,36 +441,11 @@ func (f *volumeFS) write(ctx context.Context, p string, r io.Reader, replace boo
 			return failFile(409, "The file changed since it was opened. Reload it before saving.")
 		}
 	}
-	stage, tmp, e := f.stageUpload(d)
+	staged, e := f.stageIn(ctx, d, n, r)
 	if e != nil {
 		return e
 	}
-	defer stage.Close()
-	fd, e := unix.Openat(int(stage.Fd()), tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
-	if e != nil {
-		return e
-	}
-	file := os.NewFile(uintptr(fd), tmp)
-	sum := md5.New()
-	defer func() { file.Close(); _ = unix.Unlinkat(int(stage.Fd()), tmp, 0) }()
-	if e = f.own(file); e != nil {
-		return e
-	}
-	if _, e = copyContext(ctx, io.MultiWriter(file, sum), r); e != nil {
-		return e
-	}
-	if e = setUserAttr(file, "angel_md5", hex.EncodeToString(sum.Sum(nil))); e != nil {
-		return e
-	}
-	if e = file.Chmod(mode); e != nil {
-		return e
-	}
-	if e = file.Sync(); e != nil {
-		return e
-	}
-	if e = file.Close(); e != nil {
-		return e
-	}
+	defer staged.discard()
 	if expected != "" {
 		current, e := regularAt(d, n)
 		if e != nil {
@@ -484,14 +457,127 @@ func (f *volumeFS) write(ctx context.Context, p string, r io.Reader, replace boo
 			return failFile(409, "The file changed. Reload before saving.")
 		}
 	}
+	return staged.publish(replace)
+}
+
+// stagedFile is a complete, synced file in the destination directory's staging area, not yet
+// visible at its name. Writing it needs no volume lock: staging names are random and internal.
+// publish makes it visible, under the volume's exclusive lock; discard removes what's left.
+type stagedFile struct {
+	dir     *os.File // the destination's directory
+	ownDir  bool     // discard closes dir
+	stage   *os.File
+	tmp     string
+	name    string
+	etag    string
+	size    int64
+	settled bool
+}
+
+// stage writes r to a staging file for p, creating nothing at p itself.
+func (f *volumeFS) stage(ctx context.Context, p string, r io.Reader) (*stagedFile, error) {
+	d, n, e := f.parent(p)
+	if e != nil {
+		return nil, e
+	}
+	staged, e := f.stageIn(ctx, d, n, r)
+	if e != nil {
+		d.Close()
+		return nil, e
+	}
+	staged.ownDir = true
+	return staged, nil
+}
+
+func (f *volumeFS) stageIn(ctx context.Context, d *os.File, n string, r io.Reader) (*stagedFile, error) {
+	// Keep the current file's permissions when replacing it.
+	mode := os.FileMode(0644)
+	if s, e := statAt(d, n); e == nil && s.Mode&unix.S_IFMT == unix.S_IFREG {
+		mode = os.FileMode(s.Mode & 0777)
+	}
+	stage, tmp, e := f.stageUpload(d)
+	if e != nil {
+		return nil, e
+	}
+	staged := &stagedFile{dir: d, stage: stage, tmp: tmp, name: n}
+	fd, e := unix.Openat(int(stage.Fd()), tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
+	if e != nil {
+		stage.Close()
+		return nil, e
+	}
+	file := os.NewFile(uintptr(fd), tmp)
+	fail := func(e error) (*stagedFile, error) {
+		file.Close()
+		_ = unix.Unlinkat(int(stage.Fd()), tmp, 0)
+		stage.Close()
+		return nil, e
+	}
+	sum := md5.New()
+	if e = f.own(file); e != nil {
+		return fail(e)
+	}
+	n64, e := copyContext(ctx, io.MultiWriter(file, sum), r)
+	if e != nil {
+		return fail(e)
+	}
+	staged.etag, staged.size = hex.EncodeToString(sum.Sum(nil)), n64
+	if e = setUserAttr(file, "angel_md5", staged.etag); e != nil {
+		return fail(e)
+	}
+	if e = file.Chmod(mode); e != nil {
+		return fail(e)
+	}
+	if e = file.Sync(); e != nil {
+		return fail(e)
+	}
+	if e = file.Close(); e != nil {
+		_ = unix.Unlinkat(int(stage.Fd()), tmp, 0)
+		stage.Close()
+		return nil, e
+	}
+	return staged, nil
+}
+
+// publish puts the staged file at its name. Without replace, an existing name fails.
+func (s *stagedFile) publish(replace bool) error {
+	if st, e := statAt(s.dir, s.name); e == nil {
+		if !replace {
+			return os.ErrExist
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			return failFile(400, "Only regular files can be overwritten.")
+		}
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
 	// Hard-link publication is atomic and no-clobber for new files.
 	if !replace {
-		if e = unix.Linkat(int(stage.Fd()), tmp, int(d.Fd()), n, 0); e != nil {
+		if e := unix.Linkat(int(s.stage.Fd()), s.tmp, int(s.dir.Fd()), s.name, 0); e != nil {
 			return e
 		}
-		return unix.Unlinkat(int(stage.Fd()), tmp, 0)
+		return nil // discard unlinks the staging name
 	}
-	return unix.Renameat(int(stage.Fd()), tmp, int(d.Fd()), n)
+	if e := unix.Renameat(int(s.stage.Fd()), s.tmp, int(s.dir.Fd()), s.name); e != nil {
+		return e
+	}
+	s.settled = true
+	return nil
+}
+
+// discard removes the staging file if publish didn't move it, and closes the directories.
+// It is safe after a publish and safe to call twice.
+func (s *stagedFile) discard() {
+	if s.stage == nil {
+		return
+	}
+	if !s.settled {
+		_ = unix.Unlinkat(int(s.stage.Fd()), s.tmp, 0)
+	}
+	s.stage.Close()
+	s.stage = nil
+	if s.ownDir {
+		s.dir.Close()
+	}
 }
 
 func (f *volumeFS) stageUpload(dest *os.File) (*os.File, string, error) {

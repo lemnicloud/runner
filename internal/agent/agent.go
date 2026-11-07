@@ -34,7 +34,8 @@ type Agent struct {
 	reported map[string]api.CellStatus
 	done     map[string]bool // releases already checked out, so a stale snapshot doesn't redo them
 	// Last status sent per volume, so unchanged volumes aren't reported every pass.
-	fileLocks       sync.Map
+	fileLocks       sync.Map // volume id → *volumeRWLock
+	mountpoints     sync.Map // volume dataset → last known mountpoint, checked on each open
 	uploadLocks     sync.Map
 	reportedVolumes map[string]api.VolumeStatus
 	// Checkouts and builds running in this process: release → service.

@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -76,6 +78,11 @@ func (f *volumeFS) fileETag(p string) (string, error) {
 		return "", err
 	}
 	defer file.Close()
+	return openFileETag(file)
+}
+
+// openFileETag is the ETag of an open file, so it matches the bytes read from that file.
+func openFileETag(file *os.File) (string, error) {
 	if v, err := getUserAttr(file, "angel_md5"); err == nil && v != "" {
 		return v, nil
 	}
@@ -144,6 +151,14 @@ func (f *volumeFS) deleteMany(ctx context.Context, paths []string) (api.FileResp
 	return api.FileResponse{Status: 200, Entries: failed, Total: len(paths) - len(failed)}, nil
 }
 
+// listKeys lists objects for S3, in S3 key order, after req.Cursor (the last key or common
+// prefix of the previous page).
+//
+// Keys sort as whole strings, so a directory sorts as its name plus "/": "a-b" comes before
+// "a/x" because '-' is below '/'. Each directory is sorted that way before it is walked.
+// A directory whose keys all sort at or before the cursor is skipped unread, and the walk
+// starts at the deepest directory the prefix names, so a page costs about its own size plus
+// the directories on the path to the cursor, not the whole volume.
 func (f *volumeFS) listKeys(ctx context.Context, req api.FileRequest) (api.FileResponse, error) {
 	maxKeys := req.MaxKeys
 	if maxKeys <= 0 || maxKeys > 1000 {
@@ -151,30 +166,28 @@ func (f *volumeFS) listKeys(ctx context.Context, req api.FileRequest) (api.FileR
 	}
 	var entries []api.FileEntry
 	truncated := false
+	full := func() bool {
+		if len(entries) >= maxKeys {
+			truncated = true
+			return true
+		}
+		return false
+	}
 	var walk func(dir *os.File, rel string) error
 	walk = func(dir *os.File, rel string) error {
-		names, err := dir.Readdirnames(-1)
+		names, err := sortedEntries(dir)
 		if err != nil {
 			return err
 		}
-		sort.Strings(names)
-		for _, name := range names {
+		for _, e := range names {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if strings.HasPrefix(name, "._angelcloud") {
-				continue
-			}
-			key := name
+			key := e.name
 			if rel != "" {
-				key = rel + "/" + name
+				key = rel + "/" + e.name
 			}
-			s, err := statAt(dir, name)
-			if err != nil {
-				continue
-			}
-			mode := s.Mode & unix.S_IFMT
-			if mode == unix.S_IFDIR {
+			if e.dir {
 				common := key + "/"
 				if req.Prefix != "" && !strings.HasPrefix(common, req.Prefix) && !strings.HasPrefix(req.Prefix, common) {
 					continue
@@ -182,14 +195,18 @@ func (f *volumeFS) listKeys(ctx context.Context, req api.FileRequest) (api.FileR
 				if req.Delimiter == "/" && (req.Prefix == "" || strings.HasPrefix(common, req.Prefix)) {
 					if common > req.Cursor {
 						entries = append(entries, api.FileEntry{Name: common, Type: "prefix"})
-						if len(entries) >= maxKeys {
-							truncated = true
+						if full() {
 							return errListFull
 						}
 					}
 					continue
 				}
-				child, err := openDirAt(dir, name)
+				// Every key below sorts after common. If the cursor is past common and not
+				// inside it, it is past all of them.
+				if req.Cursor >= common && !strings.HasPrefix(req.Cursor, common) {
+					continue
+				}
+				child, err := openDirAt(dir, e.name)
 				if err != nil {
 					continue
 				}
@@ -200,31 +217,118 @@ func (f *volumeFS) listKeys(ctx context.Context, req api.FileRequest) (api.FileR
 				}
 				continue
 			}
-			if mode != unix.S_IFREG {
+			if key <= req.Cursor || (req.Prefix != "" && !strings.HasPrefix(key, req.Prefix)) {
 				continue
 			}
-			if req.Prefix != "" && !strings.HasPrefix(key, req.Prefix) {
-				continue
-			}
-			if key <= req.Cursor {
+			s, err := statAt(dir, e.name)
+			if err != nil || s.Mode&unix.S_IFMT != unix.S_IFREG {
 				continue
 			}
 			entries = append(entries, api.FileEntry{Name: key, Type: "file", Size: s.Size, Modified: time.Unix(s.Mtim.Sec, s.Mtim.Nsec)})
-			if len(entries) >= maxKeys {
-				truncated = true
+			if full() {
 				return errListFull
 			}
 		}
 		return nil
 	}
-	if err := walk(f.root, ""); err != nil && !errors.Is(err, errListFull) {
+	start, rel, err := f.prefixDir(req.Prefix)
+	if err != nil {
 		return api.FileResponse{}, err
+	}
+	if start != nil {
+		err = walk(start, rel)
+		start.Close()
+		if err != nil && !errors.Is(err, errListFull) {
+			return api.FileResponse{}, err
+		}
 	}
 	resp := api.FileResponse{Status: 200, Entries: entries, Total: len(entries)}
 	if truncated && len(entries) > 0 {
 		resp.Next = entries[len(entries)-1].Name
 	}
 	return resp, nil
+}
+
+type listEntry struct {
+	name string
+	dir  bool
+}
+
+// sortedEntries reads a directory's regular files and subdirectories in S3 key order, leaving
+// out internal names. Types come from the directory entries; only an entry whose type the
+// filesystem didn't record is stat'ed.
+func sortedEntries(dir *os.File) ([]listEntry, error) {
+	all, err := dir.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]listEntry, 0, len(all))
+	for _, e := range all {
+		name := e.Name()
+		if strings.HasPrefix(name, "._angelcloud") {
+			continue
+		}
+		t := e.Type()
+		if t == fs.ModeIrregular {
+			s, err := statAt(dir, name)
+			if err != nil {
+				continue
+			}
+			switch s.Mode & unix.S_IFMT {
+			case unix.S_IFDIR:
+				t = fs.ModeDir
+			case unix.S_IFREG:
+				t = 0
+			default:
+				continue
+			}
+		}
+		switch {
+		case t.IsDir():
+			out = append(out, listEntry{name: name, dir: true})
+		case t.IsRegular():
+			out = append(out, listEntry{name: name})
+		}
+	}
+	sortKey := func(e listEntry) string {
+		if e.dir {
+			return e.name + "/"
+		}
+		return e.name
+	}
+	slices.SortFunc(out, func(a, b listEntry) int { return strings.Compare(sortKey(a), sortKey(b)) })
+	return out, nil
+}
+
+// prefixDir opens the deepest directory every key with prefix must be under: for "a/b/c" that
+// is a/b, returned with its key "a/b". A missing directory, or one with an internal name,
+// means no keys, and returns nil. The directory is always a new descriptor for the caller to
+// close: reading entries moves a descriptor's position, so the root's own is never read.
+func (f *volumeFS) prefixDir(prefix string) (*os.File, string, error) {
+	rel := ""
+	if i := strings.LastIndexByte(prefix, '/'); i > 0 {
+		rel = prefix[:i]
+	}
+	cur, err := openDirAt(f.root, ".")
+	if err != nil || rel == "" {
+		return cur, "", err
+	}
+	for _, name := range strings.Split(rel, "/") {
+		if name == "" || name == "." || name == ".." || strings.HasPrefix(name, "._angelcloud") {
+			cur.Close()
+			return nil, "", nil
+		}
+		next, err := openDirAt(cur, name)
+		cur.Close()
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.EMLINK) {
+				return nil, "", nil
+			}
+			return nil, "", err
+		}
+		cur = next
+	}
+	return cur, rel, nil
 }
 
 var errListFull = errors.New("list full")
@@ -429,62 +533,73 @@ func (f *volumeFS) abortMultipart(id string) error {
 	return removeAt(context.Background(), root, id)
 }
 
-func (f *volumeFS) completeMultipart(ctx context.Context, req api.FileRequest) (api.FileResponse, error) {
+// assembleMultipart joins an upload's parts into a staged file for its key. The caller
+// publishes it under the volume lock, then removes the upload. With block cloning on, the
+// copy_file_range joins are metadata only.
+func (f *volumeFS) assembleMultipart(ctx context.Context, req api.FileRequest) (*stagedFile, error) {
 	dir, key, err := f.uploadDir(req.UploadID)
 	if err != nil {
-		return api.FileResponse{}, err
+		return nil, err
 	}
 	defer dir.Close()
 	if len(req.Parts) == 0 {
-		return api.FileResponse{}, failFile(400, "List the parts to complete.")
+		return nil, failFile(400, "List the parts to complete.")
 	}
 	if err := f.mkdirParents(key); err != nil {
-		return api.FileResponse{}, err
+		return nil, err
 	}
 	parent, name, err := f.parent(key)
 	if err != nil {
-		return api.FileResponse{}, err
+		return nil, err
 	}
-	defer parent.Close()
 	stage, tmp, err := f.stageUpload(parent)
 	if err != nil {
-		return api.FileResponse{}, err
+		parent.Close()
+		return nil, err
 	}
-	defer stage.Close()
+	staged := &stagedFile{dir: parent, ownDir: true, stage: stage, tmp: tmp, name: name}
 	fd, err := unix.Openat(int(stage.Fd()), tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
-		return api.FileResponse{}, err
+		staged.settled = true // nothing was created
+		staged.discard()
+		return nil, err
 	}
 	out := os.NewFile(uintptr(fd), tmp)
-	defer func() { out.Close(); _ = unix.Unlinkat(int(stage.Fd()), tmp, 0) }()
+	ok := false
+	defer func() {
+		out.Close()
+		if !ok {
+			staged.discard()
+		}
+	}()
 	partSums := md5.New()
 	var prev int
 	for i, part := range req.Parts {
 		if part.Number <= prev {
-			return api.FileResponse{}, failFile(400, "Parts must be in ascending order.")
+			return nil, failFile(400, "Parts must be in ascending order.")
 		}
 		prev = part.Number
 		src, err := regularAt(dir, partName(part.Number))
 		if err != nil {
-			return api.FileResponse{}, failFile(400, "A listed part is missing.")
+			return nil, failFile(400, "A listed part is missing.")
 		}
 		info, err := src.Stat()
 		if err != nil {
 			src.Close()
-			return api.FileResponse{}, err
+			return nil, err
 		}
 		if i < len(req.Parts)-1 && info.Size() < 5<<20 {
 			src.Close()
-			return api.FileResponse{}, failFile(400, "Each part except the last must be at least 5 MiB.")
+			return nil, failFile(400, "Each part except the last must be at least 5 MiB.")
 		}
 		etag, _ := getUserAttr(src, "angel_md5")
 		if part.ETag != "" && etag != "" && !strings.EqualFold(strings.Trim(part.ETag, `"`), etag) {
 			src.Close()
-			return api.FileResponse{}, failFile(400, "A part ETag does not match.")
+			return nil, failFile(400, "A part ETag does not match.")
 		}
 		if _, err = copyFileRange(ctx, out, src); err != nil {
 			src.Close()
-			return api.FileResponse{}, err
+			return nil, err
 		}
 		src.Close()
 		sum, _ := hex.DecodeString(etag)
@@ -494,37 +609,33 @@ func (f *volumeFS) completeMultipart(ctx context.Context, req api.FileRequest) (
 	}
 	etag := hex.EncodeToString(partSums.Sum(nil)) + "-" + strconv.Itoa(len(req.Parts))
 	if err := setUserAttr(out, "angel_md5", etag); err != nil {
-		return api.FileResponse{}, err
+		return nil, err
 	}
 	if err := f.own(out); err != nil {
-		return api.FileResponse{}, err
+		return nil, err
 	}
 	if err := out.Chmod(0644); err != nil {
-		return api.FileResponse{}, err
+		return nil, err
 	}
 	if err := out.Sync(); err != nil {
-		return api.FileResponse{}, err
+		return nil, err
+	}
+	staged.etag = etag
+	if info, err := out.Stat(); err == nil {
+		staged.size = info.Size()
 	}
 	if err := out.Close(); err != nil {
-		return api.FileResponse{}, err
+		return nil, err
 	}
-	if err := unix.Renameat(int(stage.Fd()), tmp, int(parent.Fd()), name); err != nil {
-		return api.FileResponse{}, err
-	}
-	_ = f.abortMultipart(req.UploadID)
-	return api.FileResponse{Status: 200, ETag: etag}, nil
+	ok = true
+	return staged, nil
 }
 
 func (f *volumeFS) copyPart(ctx context.Context, a *Agent, namespace string, req api.FileRequest) (api.FileResponse, error) {
 	var src *os.File
 	if req.DestinationVolume != "" {
-		srcFS, release, err := a.prepareVolume(ctx, api.FileOffer{Volume: req.DestinationVolume, Namespace: namespace, Request: api.FileRequest{Path: req.Path}}, lockShared)
-		if err != nil {
-			return api.FileResponse{}, err
-		}
-		defer release()
-		src, err = srcFS.openRange(api.FileRequest{Path: req.Path, Offset: req.Offset, Length: req.Length})
-		if err != nil {
+		var err error
+		if src, err = a.openSource(ctx, namespace, req.DestinationVolume, req); err != nil {
 			return api.FileResponse{}, err
 		}
 	} else {
@@ -542,17 +653,31 @@ func (f *volumeFS) copyPart(ctx context.Context, a *Agent, namespace string, req
 	return f.writePart(ctx, req, reader)
 }
 
-func (f *volumeFS) copyFrom(ctx context.Context, a *Agent, namespace string, req api.FileRequest) error {
+// openSource opens a file on another volume of this runner to read from. The source volume's
+// lock is held only while opening: the open file keeps its contents even if it is replaced or
+// deleted afterward, and a dataset with an open file can't be destroyed.
+func (a *Agent) openSource(ctx context.Context, namespace, volume string, req api.FileRequest) (*os.File, error) {
+	srcFS, release, err := a.prepareVolume(ctx, api.FileOffer{Volume: volume, Namespace: namespace, Request: api.FileRequest{Path: req.Path}}, lockShared)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return srcFS.openRange(api.FileRequest{Path: req.Path, Offset: req.Offset, Length: req.Length})
+}
+
+// copyFrom copies a file from another volume on this runner. Bytes are staged without either
+// volume's lock; only publishing takes this volume's.
+func (a *Agent) copyFrom(ctx context.Context, f *volumeFS, offer api.FileOffer) error {
+	req := offer.Request
+	if !req.Replace {
+		if info, err := f.stat(req.Destination); err == nil && info.Status == 200 {
+			return os.ErrExist
+		}
+	}
 	if err := f.mkdirParents(req.Destination); err != nil {
 		return err
 	}
-	srcOffer := api.FileOffer{Volume: req.DestinationVolume, Namespace: namespace, Request: api.FileRequest{Path: req.Path}}
-	srcFS, release, err := a.prepareVolume(ctx, srcOffer, lockShared)
-	if err != nil {
-		return err
-	}
-	defer release()
-	src, err := srcFS.openRange(api.FileRequest{Path: req.Path, Offset: req.Offset, Length: req.Length})
+	src, err := a.openSource(ctx, offer.Namespace, req.DestinationVolume, req)
 	if err != nil {
 		return err
 	}
@@ -561,7 +686,17 @@ func (f *volumeFS) copyFrom(ctx context.Context, a *Agent, namespace string, req
 	if req.Length > 0 {
 		reader = io.LimitReader(src, req.Length)
 	}
-	return f.write(ctx, req.Destination, reader, req.Replace, "")
+	staged, err := f.stage(ctx, req.Destination, reader)
+	if err != nil {
+		return err
+	}
+	defer staged.discard()
+	unlock, err := a.lockVolume(ctx, offer.Volume)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return staged.publish(req.Replace)
 }
 
 func (f *volumeFS) sweepMultipart(ctx context.Context) {

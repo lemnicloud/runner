@@ -56,11 +56,17 @@ func TestVolumeStorageParentsHiddenMD5RangeAndParts(t *testing.T) {
 	mustFile(t, err)
 	part, err := f.writePart(ctx, api.FileRequest{UploadID: created.UploadID, PartNumber: 1}, strings.NewReader("xyz"))
 	mustFile(t, err)
-	done, err := f.completeMultipart(ctx, api.FileRequest{UploadID: created.UploadID, Parts: []api.FilePart{{Number: 1, ETag: part.ETag}}})
+	done, err := f.assembleMultipart(ctx, api.FileRequest{UploadID: created.UploadID, Parts: []api.FilePart{{Number: 1, ETag: part.ETag}}})
 	mustFile(t, err)
-	if !strings.HasSuffix(done.ETag, "-1") {
-		t.Fatal(done.ETag)
+	if !strings.HasSuffix(done.etag, "-1") || done.size != 3 {
+		t.Fatal(done.etag, done.size)
 	}
+	if _, err := os.Stat(dir + "/a/b/parted"); !os.IsNotExist(err) {
+		t.Fatal("assembled object visible before publish", err)
+	}
+	mustFile(t, done.publish(true))
+	done.discard()
+	mustFile(t, f.abortMultipart(created.UploadID))
 	body, err := os.ReadFile(dir + "/a/b/parted")
 	mustFile(t, err)
 	if string(body) != "xyz" {

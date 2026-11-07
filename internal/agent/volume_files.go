@@ -4,15 +4,28 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
 	"sync"
-	"time"
 
 	"angelcloud/backend/api"
 )
 
-func (a *Agent) volumeFileLock(id string) *sync.RWMutex {
-	v, _ := a.fileLocks.LoadOrStore(id, &sync.RWMutex{})
-	return v.(*sync.RWMutex)
+func (a *Agent) volumeFileLock(id string) *volumeRWLock {
+	if v, ok := a.fileLocks.Load(id); ok {
+		return v.(*volumeRWLock)
+	}
+	v, _ := a.fileLocks.LoadOrStore(id, newVolumeRWLock())
+	return v.(*volumeRWLock)
+}
+
+// lockVolume takes a volume's lock on its own, for a step that needs it after the volume
+// was opened without it. It returns the release.
+func (a *Agent) lockVolume(ctx context.Context, id string) (func(), error) {
+	lock := a.volumeFileLock(id)
+	if err := lock.lock(ctx, true); err != nil {
+		return nil, err
+	}
+	return func() { lock.unlock(true) }, nil
 }
 
 func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.Reader) (api.FileResponse, error) {
@@ -20,8 +33,14 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 	switch offer.Request.Op {
 	case "list", "stat", "read", "list-parts", "list-uploads":
 		mode = lockShared
-	case "part", "part-copy":
+	case "part", "part-copy", "upload", "complete":
+		// These stream or assemble bytes into a staging file without the lock, then take it
+		// only to publish.
 		mode = lockNone
+	case "copy":
+		if offer.Request.DestinationVolume != "" && offer.Request.DestinationVolume != offer.Volume {
+			mode = lockNone
+		}
 	}
 	fs, release, err := a.prepareVolume(ctx, offer, mode)
 	if err != nil {
@@ -51,7 +70,22 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 		})
 	case "complete":
 		return a.withUploadLock(req.UploadID, func() (api.FileResponse, error) {
-			return fs.completeMultipart(ctx, req)
+			staged, err := fs.assembleMultipart(ctx, req)
+			if err != nil {
+				return api.FileResponse{}, err
+			}
+			defer staged.discard()
+			unlock, err := a.lockVolume(ctx, offer.Volume)
+			if err != nil {
+				return api.FileResponse{}, err
+			}
+			err = staged.publish(true)
+			unlock()
+			if err != nil {
+				return api.FileResponse{}, err
+			}
+			_ = fs.abortMultipart(req.UploadID)
+			return api.FileResponse{Status: 200, ETag: staged.etag}, nil
 		})
 	case "abort":
 		return a.withUploadLock(req.UploadID, func() (api.FileResponse, error) {
@@ -81,20 +115,33 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 				return api.FileResponse{}, e
 			}
 		}
-		err = fs.write(ctx, req.Path, upload, req.Replace, "")
+		if !req.Replace {
+			// Fail before reading the body. publish checks again.
+			if info, e := fs.stat(req.Path); e == nil && info.Status == 200 {
+				return fileResult(os.ErrExist), nil
+			}
+		}
+		staged, err := fs.stage(ctx, req.Path, upload)
+		if err != nil {
+			return fileResult(err), nil
+		}
+		defer staged.discard()
+		unlock, err := a.lockVolume(ctx, offer.Volume)
+		if err != nil {
+			return api.FileResponse{}, err
+		}
+		err = staged.publish(req.Replace)
+		unlock()
 		resp := fileResult(err)
 		if err == nil {
-			resp.ETag, _ = fs.fileETag(req.Path)
-			if info, e := fs.stat(req.Path); e == nil {
-				resp.Size = info.Size
-			}
+			resp.ETag, resp.Size = staged.etag, staged.size
 		}
 		return resp, nil
 	case "create":
 		err = fs.write(ctx, req.Path, bytes.NewReader(nil), false, "")
 	case "copy":
 		if req.DestinationVolume != "" && req.DestinationVolume != offer.Volume {
-			err = fs.copyFrom(ctx, a, offer.Namespace, req)
+			err = a.copyFrom(ctx, fs, offer)
 			break
 		}
 		err = fs.mutate(ctx, req)
@@ -135,34 +182,21 @@ func (a *Agent) prepareVolume(ctx context.Context, offer api.FileOffer, mode vol
 	}
 	lock := a.volumeFileLock(offer.Volume)
 	releaseLock := func() {}
-	switch mode {
-	case lockNone:
-	case lockShared:
-		lock.RLock()
-		releaseLock = lock.RUnlock
-	default:
-		for !lock.TryLock() {
-			if !sleep(ctx, 50*time.Millisecond) {
-				return nil, nil, ctx.Err()
-			}
+	if mode != lockNone {
+		exclusive := mode == lockExclusive
+		if err := lock.lock(ctx, exclusive); err != nil {
+			return nil, nil, err
 		}
-		releaseLock = lock.Unlock
+		releaseLock = func() { lock.unlock(exclusive) }
 	}
-	if err := ctx.Err(); err != nil {
-		releaseLock()
-		return nil, nil, err
-	}
-	dir, err := zfsMountpoint(a.volumeDataset(offer.Namespace, offer.Volume))
+	root, err := a.openVolumeRoot(a.volumeDataset(offer.Namespace, offer.Volume))
 	if err != nil {
 		releaseLock()
 		return nil, nil, failFile(503, "The volume filesystem is unavailable.")
 	}
-	fs, err := openVolumeFS(dir, svcUID)
-	if err != nil {
-		releaseLock()
-		return nil, nil, err
-	}
-	return fs, func() { fs.root.Close(); releaseLock() }, nil
+	fs := &volumeFS{root: root, uid: svcUID}
+	var once sync.Once
+	return fs, func() { once.Do(func() { fs.root.Close(); releaseLock() }) }, nil
 }
 
 func (a *Agent) withUploadLock(id string, fn func() (api.FileResponse, error)) (api.FileResponse, error) {
