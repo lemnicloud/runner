@@ -135,6 +135,16 @@ func readUpload(ctx context.Context, stream runnerv1.Runner_TransferClient, pw *
 	}
 }
 
+// downloadSize is how many bytes a download sends: what is left after offset, capped by length
+// when length is set.
+func downloadSize(total, offset, length int64) int64 {
+	size := max(total-max(offset, 0), 0)
+	if length > 0 && length < size {
+		size = length
+	}
+	return size
+}
+
 func (a *Agent) grpcDownload(ctx context.Context, offer api.FileOffer, op *runnerv1.FileOperation) {
 	fail := func(err error) {
 		client := a.dataClient()
@@ -184,11 +194,9 @@ func (a *Agent) grpcDownload(ctx context.Context, offer api.FileOffer, op *runne
 		return
 	}
 	etag, _ := fs.fileETag(offer.Request.Path)
-	size := stat.Size()
-	if offer.Request.Length > 0 && offer.Request.Length < size {
-		size = offer.Request.Length
-	}
-	if err := stream.Send(&runnerv1.TransferRunner{Body: &runnerv1.TransferRunner_Header{Header: &runnerv1.TransferHeader{Size: size, Etag: etag}}}); err != nil {
+	total := stat.Size()
+	size := downloadSize(total, offer.Request.Offset, offer.Request.Length)
+	if err := stream.Send(&runnerv1.TransferRunner{Body: &runnerv1.TransferRunner_Header{Header: &runnerv1.TransferHeader{Size: size, Etag: etag, Total: &total}}}); err != nil {
 		return
 	}
 	buf := make([]byte, api.FileChunk)
