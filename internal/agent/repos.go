@@ -348,7 +348,7 @@ func (a *Agent) reconcileDrops(ctx context.Context, snap *api.WatchResponse) {
 func (a *Agent) measureRepoUsage(snap *api.WatchResponse) {
 	root := a.cfg.ZFSPrefix + "/repos"
 	if !zfsExists(root) {
-		a.repoUsage = map[string]api.RepoDisk{}
+		a.repoUsage = a.withVolumeRoots(map[string]api.RepoDisk{})
 		return
 	}
 	// Depth 2 is repos/<namespace>/<service>. used on the service includes its git store and releases.
@@ -375,7 +375,179 @@ func (a *Agent) measureRepoUsage(snap *api.WatchResponse) {
 		}
 		usage[repo.NamespaceID] = disk
 	}
-	a.repoUsage = usage
+	// Depth 2 under the root is repos/<namespace>/<service>. Every one is reported, so the
+	// backend can tell which ones it no longer knows.
+	for ds := range space {
+		rel, ok := strings.CutPrefix(ds, root+"/")
+		if !ok {
+			continue
+		}
+		namespaceID, serviceID, hasService := strings.Cut(rel, "/")
+		if strings.Contains(serviceID, "/") {
+			continue
+		}
+		disk := usage[namespaceID]
+		if hasService {
+			disk.Datasets = append(disk.Datasets, serviceID)
+		}
+		usage[namespaceID] = disk
+	}
+	a.repoUsage = a.withVolumeRoots(usage)
+}
+
+// withVolumeRoots adds every namespace with a volumes/<namespace>, so an empty one is reported.
+func (a *Agent) withVolumeRoots(usage map[string]api.RepoDisk) map[string]api.RepoDisk {
+	root := a.cfg.ZFSPrefix + "/volumes"
+	if !zfsExists(root) {
+		return usage
+	}
+	space, err := zfsSpace(root, 1, "used")
+	if err != nil {
+		a.log.Warn("listing volume roots", "error", err)
+		return usage
+	}
+	for ds := range space {
+		namespaceID, ok := strings.CutPrefix(ds, root+"/")
+		if !ok {
+			continue
+		}
+		disk := usage[namespaceID]
+		disk.VolumeRoot = true
+		usage[namespaceID] = disk
+	}
+	return usage
+}
+
+// reconcileNamespaceDrops destroys the roots of namespaces that no longer exist, once they're
+// empty. A root with anything in it stays: its children have their own rules, and a volume
+// is never destroyed this way.
+func (a *Agent) reconcileNamespaceDrops(snap *api.WatchResponse) {
+	inUse := map[string]bool{}
+	for _, c := range snap.Cells {
+		inUse[c.NamespaceID] = true
+	}
+	for _, r := range snap.Releases {
+		inUse[r.NamespaceID] = true
+	}
+	for _, r := range snap.Repos {
+		inUse[r.NamespaceID] = true
+	}
+	for _, v := range snap.Volumes {
+		inUse[v.NamespaceID] = true
+	}
+	for _, q := range snap.Quotas {
+		inUse[q.NamespaceID] = true
+	}
+	for _, k := range snap.NamespaceKeys {
+		inUse[k.NamespaceID] = true
+	}
+	for _, namespaceID := range snap.NamespaceDrops {
+		if !recordIDRe.MatchString(namespaceID) {
+			a.log.Error("refusing to drop a namespace root: invalid id", "namespace", namespaceID)
+			continue
+		}
+		if inUse[namespaceID] {
+			a.log.Error("refusing to drop a namespace root: still in use", "namespace", namespaceID)
+			continue
+		}
+		for _, kind := range []string{"repos", "volumes"} {
+			a.dropEmptyRoot(a.cfg.ZFSPrefix+"/"+kind+"/"+namespaceID, namespaceID)
+		}
+	}
+}
+
+func (a *Agent) dropEmptyRoot(root, namespaceID string) {
+	if !zfsExists(root) {
+		return
+	}
+	children, err := run("zfs", "list", "-H", "-d", "1", "-t", "all", "-o", "name", root)
+	if err != nil {
+		a.log.Error("checking a namespace root", "dataset", root, "error", err)
+		return
+	}
+	// The list includes the root itself.
+	if strings.Count(strings.TrimSpace(children), "\n") > 0 {
+		return
+	}
+	// A root holds no files of its own. If it's somehow got some, leave it for an operator.
+	// A locked root can't be read, and with its namespace gone its key is too.
+	dir, err := zfsMountpoint(root)
+	switch {
+	case err == nil:
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			a.log.Error("checking a namespace root", "dataset", root, "error", err)
+			return
+		}
+		if len(entries) > 0 {
+			a.log.Warn("a deleted namespace's root isn't empty, and was left alone", "dataset", root)
+			return
+		}
+	case errors.Is(err, errNotMounted):
+		status, err := run("zfs", "get", "-H", "-o", "value", "keystatus", root)
+		if err != nil || strings.TrimSpace(status) != "unavailable" {
+			a.log.Warn("a deleted namespace's root isn't mounted, and was left alone", "dataset", root)
+			return
+		}
+	default:
+		a.log.Error("checking a namespace root", "dataset", root, "error", err)
+		return
+	}
+	// Not recursive: if anything has appeared since, zfs refuses.
+	if _, err := run("zfs", "destroy", root); err != nil {
+		a.log.Error("destroying a namespace root", "dataset", root, "error", err)
+		return
+	}
+	a.log.Info("destroyed a deleted namespace's root", "namespace", namespaceID, "dataset", root)
+}
+
+// A record id: 15 lowercase letters or digits. Nothing else may reach zfs destroy.
+var recordIDRe = regexp.MustCompile(`^[a-z0-9]{15}$`)
+
+// reconcileServiceDrops destroys the service datasets the backend has marked, because their
+// services no longer exist, and only those. Anything still in use here is refused: that would
+// mean the backend and this runner disagree, and data must never go on a disagreement.
+func (a *Agent) reconcileServiceDrops(snap *api.WatchResponse) {
+	inUse := map[string]bool{}
+	for _, c := range snap.Cells {
+		inUse[c.ServiceID] = true
+	}
+	for _, r := range snap.Releases {
+		inUse[r.ServiceID] = true
+	}
+	for _, r := range snap.Repos {
+		inUse[r.ServiceID] = true
+	}
+	for _, v := range snap.Volumes {
+		if v.ServiceID != "" {
+			inUse[v.ServiceID] = true
+		}
+	}
+	for _, c := range a.state.Cells {
+		inUse[c.Service] = true
+	}
+	for _, service := range a.building {
+		inUse[service] = true
+	}
+	for _, d := range snap.ServiceDrops {
+		if !recordIDRe.MatchString(d.NamespaceID) || !recordIDRe.MatchString(d.ServiceID) {
+			a.log.Error("refusing to drop a service dataset: invalid id", "namespace", d.NamespaceID, "service", d.ServiceID)
+			continue
+		}
+		if inUse[d.ServiceID] {
+			a.log.Error("refusing to drop a service dataset: still in use", "namespace", d.NamespaceID, "service", d.ServiceID)
+			continue
+		}
+		ds := a.serviceDataset(d.NamespaceID, d.ServiceID)
+		if !zfsExists(ds) {
+			continue
+		}
+		if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+			a.log.Error("destroying a leftover service dataset", "namespace", d.NamespaceID, "service", d.ServiceID, "error", err)
+			continue
+		}
+		a.log.Info("destroyed a leftover service dataset", "namespace", d.NamespaceID, "service", d.ServiceID)
+	}
 }
 
 type refError struct{ ref string }

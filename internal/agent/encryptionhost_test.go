@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -309,6 +310,108 @@ func TestEncryptionOnHost(t *testing.T) {
 		out, err := exec.Command("jail", "-c", "path=/", "name=enctest", "command=/bin/cat", filepath.Join(target, "data.txt")).CombinedOutput()
 		if err != nil || !strings.Contains(string(out), secretMarker) {
 			t.Fatalf("read inside a jail: %v: %s", err, out)
+		}
+	})
+
+	t.Run("leftover service datasets are reported and destroyed", func(t *testing.T) {
+		const ns, kept, gone, used = "namespaceaaaaaa", "keptaaaaaaaaaaa", "goneaaaaaaaaaaa", "usedaaaaaaaaaaa"
+		keys[ns] = hostKey(0xd4)
+		s := snap("ns1", "ns2", "ns3", ns)
+		a.reconcileNamespaceKeys(s)
+		for _, service := range []string{kept, gone, used} {
+			if err := a.ensureGitDataset(ns, service); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := a.createReleaseDataset(api.Release{ID: "rel", NamespaceID: ns, ServiceID: gone}); err != nil {
+			t.Fatal(err)
+		}
+		a.measureRepoUsage(s)
+		got := a.repoUsage[ns].Datasets
+		slices.Sort(got)
+		if !slices.Equal(got, []string{gone, kept, used}) {
+			t.Fatalf("reported %q", got)
+		}
+		a.state = &state{Cells: map[string]*localCell{"c": {Service: used}}}
+		a.reconcileServiceDrops(&api.WatchResponse{ServiceDrops: []api.ServiceDrop{{NamespaceID: ns, ServiceID: gone}, {NamespaceID: ns, ServiceID: used}}})
+		if zfsExists(a.serviceDataset(ns, gone)) {
+			t.Fatal("the leftover is still there")
+		}
+		for _, service := range []string{kept, used} {
+			if !zfsExists(a.gitDataset(ns, service)) {
+				t.Fatalf("%s was destroyed", service)
+			}
+		}
+		// A locked namespace's leftovers go too.
+		repos := prefix + "/repos/" + ns
+		if _, err := run("zfs", "unmount", "-f", repos); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := run("zfs", "unload-key", repos); err != nil {
+			t.Fatal(err)
+		}
+		a.reconcileServiceDrops(&api.WatchResponse{ServiceDrops: []api.ServiceDrop{{NamespaceID: ns, ServiceID: kept}}})
+		if zfsExists(a.serviceDataset(ns, kept)) {
+			t.Fatal("a locked leftover is still there")
+		}
+		a.reconcileNamespaceKeys(s)
+		a.measureRepoUsage(s)
+		if got := a.repoUsage[ns].Datasets; !slices.Equal(got, []string{used}) {
+			t.Fatalf("reported after drops %q", got)
+		}
+	})
+
+	t.Run("a deleted namespace's empty roots are destroyed, and only empty ones", func(t *testing.T) {
+		const gone, full, locked, live = "gonenamespaceaa", "fullnamespaceaa", "lockednamespace", "livenamespaceaa"
+		for _, ns := range []string{gone, full, locked, live} {
+			keys[ns] = hostKey(0xe5)
+		}
+		s := snap(gone, full, locked, live)
+		a.reconcileNamespaceKeys(s)
+		for _, ns := range []string{gone, full, locked, live} {
+			for _, kind := range []string{"repos", "volumes"} {
+				if err := a.ensureNamespaceRoot(kind, ns); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		fullVol := a.volumeDataset(full, "volaaaaaaaaaaaa")
+		if err := ensureVolume(fullVol, 64); err != nil {
+			t.Fatal(err)
+		}
+		a.measureRepoUsage(s)
+		if disk := a.repoUsage[gone]; !disk.VolumeRoot || len(disk.Datasets) != 0 {
+			t.Fatalf("usage = %+v, in %d namespaces", disk, len(a.repoUsage))
+		}
+		// A file in a root that should hold none.
+		strayRoot := prefix + "/repos/" + full
+		dir, err := zfsMountpoint(strayRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "stray"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lock(t, prefix+"/repos/"+locked)
+		// Keys are gone from the snapshot, as they are once a namespace is deleted.
+		a.reconcileNamespaceDrops(&api.WatchResponse{
+			NamespaceDrops: []string{gone, full, locked, live, "../../etc"},
+			Quotas:         []api.NamespaceQuota{{NamespaceID: live}},
+		})
+		for ds, want := range map[string]bool{
+			prefix + "/repos/" + gone:     false,
+			prefix + "/volumes/" + gone:   false,
+			strayRoot:                     true, // has a file
+			prefix + "/volumes/" + full:   true, // has a volume
+			fullVol:                       true,
+			prefix + "/repos/" + locked:   false, // locked, and empty as far as zfs can tell
+			prefix + "/volumes/" + locked: false,
+			prefix + "/repos/" + live:     true, // still in the snapshot
+			prefix + "/volumes/" + live:   true,
+		} {
+			if got := zfsExists(ds); got != want {
+				t.Errorf("%s exists = %v, want %v", ds, got, want)
+			}
 		}
 	})
 

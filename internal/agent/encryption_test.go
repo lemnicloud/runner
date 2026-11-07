@@ -145,3 +145,39 @@ func TestUnlockNamespaces(t *testing.T) {
 		t.Fatalf("calls:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+func TestReconcileServiceDrops(t *testing.T) {
+	const ns, gone, busy, cell = "namespaceaaaaaa", "goneaaaaaaaaaaa", "busyaaaaaaaaaaa", "cellaaaaaaaaaaa"
+	var exists []string
+	for _, s := range []string{gone, busy, cell} {
+		exists = append(exists, "tank/ac/repos/"+ns+"/"+s)
+	}
+	calls := fakeZFS(t, exists, "")
+	a := encryptionAgent(nil)
+	a.state = &state{Cells: map[string]*localCell{"c": {Service: cell}}}
+	a.reconcileServiceDrops(&api.WatchResponse{
+		Repos: []api.Repo{{NamespaceID: ns, ServiceID: busy}},
+		ServiceDrops: []api.ServiceDrop{
+			{NamespaceID: ns, ServiceID: gone},
+			{NamespaceID: ns, ServiceID: busy},                // in the snapshot
+			{NamespaceID: ns, ServiceID: cell},                // has a cell here
+			{NamespaceID: ns, ServiceID: "../../etc"},         // not an id
+			{NamespaceID: "..", ServiceID: "goneaaaaaaaaaaa"}, // not an id
+			{NamespaceID: ns, ServiceID: "missingaaaaaaaa"},   // already gone
+		},
+	})
+	got := calls()
+	if len(got) != 1 || got[0] != "destroy -r tank/ac/repos/"+ns+"/"+gone+" stdin=[]" {
+		t.Fatalf("calls = %q", got)
+	}
+}
+
+func TestReconcileNamespaceDropsRefusesUse(t *testing.T) {
+	const ns = "namespaceaaaaaa"
+	calls := fakeZFS(t, []string{"tank/ac/repos/" + ns}, "")
+	a := encryptionAgent(nil)
+	a.reconcileNamespaceDrops(&api.WatchResponse{NamespaceDrops: []string{ns, "../../etc"}, Cells: []api.Cell{{NamespaceID: ns}}})
+	if got := calls(); got != nil {
+		t.Fatalf("calls = %q", got)
+	}
+}

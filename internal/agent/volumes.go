@@ -82,6 +82,33 @@ func (a *Agent) reconcileVolume(ctx context.Context, v api.Volume) {
 	}
 }
 
+// noteUnknownVolumes logs volume datasets the backend doesn't list. They hold the only copy of
+// someone's data, so they're never destroyed automatically: an operator decides.
+func (a *Agent) noteUnknownVolumes(snap *api.WatchResponse) {
+	root := a.cfg.ZFSPrefix + "/volumes"
+	if !zfsExists(root) {
+		return
+	}
+	known := map[string]bool{}
+	for _, v := range snap.Volumes {
+		known[a.volumeDataset(v.NamespaceID, v.ID)] = true
+	}
+	space, err := zfsSpace(root, 2, "used")
+	if err != nil {
+		return
+	}
+	for ds := range space {
+		if strings.Count(strings.TrimPrefix(ds, root+"/"), "/") != 1 || !strings.HasPrefix(ds, root+"/") || known[ds] || a.unknownVolumes[ds] {
+			continue
+		}
+		if a.unknownVolumes == nil {
+			a.unknownVolumes = map[string]bool{}
+		}
+		a.unknownVolumes[ds] = true
+		a.log.Warn("a volume dataset isn't known to the backend, and was left alone", "dataset", ds)
+	}
+}
+
 // ensureVolume creates a volume's dataset, or brings its size up to date.
 func ensureVolume(ds string, sizeMB int) error {
 	quota := strconv.FormatInt(int64(sizeMB)<<20, 10)

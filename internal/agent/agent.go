@@ -47,7 +47,9 @@ type Agent struct {
 	objsetIDs map[string]uint64
 	// repoUsage is repository disk per namespace, copied into heartbeats. Reconcile writes it.
 	repoUsage map[string]api.RepoDisk
-	logs      *logCapture
+	// Volume datasets already logged as unknown to the backend. Reconcile only.
+	unknownVolumes map[string]bool
+	logs           *logCapture
 	// The namespaces' ZFS keys from the last snapshot. Only ever held in memory.
 	namespaceKeys atomic.Pointer[map[string]string]
 	// Serializes creating encryption roots: reconciles and checkouts both do.
@@ -117,9 +119,12 @@ func (a *Agent) reconcile(ctx context.Context, snap *api.WatchResponse) {
 	a.reconcileQuotas(snap)
 	a.reconcileReleases(ctx, snap)
 	a.reconcileDrops(ctx, snap)
+	a.reconcileServiceDrops(snap)
+	a.reconcileNamespaceDrops(snap)
 	a.reconcileVolumes(ctx, snap) // before cells, which mount them
 	a.reconcileCells(ctx, snap)
 	a.measureRepoUsage(snap)
+	a.noteUnknownVolumes(snap)
 	a.saveMetricsTargets(snap)
 
 	a.applied.Store(snap.Revision)
