@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -107,9 +108,22 @@ func zfsExists(dataset string) bool {
 	return err == nil
 }
 
+// errNotMounted is a dataset whose files aren't there, usually because its key isn't loaded.
+// Its mountpoint is then an empty directory in the parent, which must never be used: a write
+// would land outside the dataset, and unencrypted.
+var errNotMounted = errors.New("dataset isn't mounted")
+
+// zfsMountpoint is where a mounted dataset's files are.
 func zfsMountpoint(dataset string) (string, error) {
-	out, err := run("zfs", "get", "-H", "-o", "value", "mountpoint", dataset)
-	return strings.TrimSpace(out), err
+	out, err := run("zfs", "list", "-H", "-o", "mounted,mountpoint", dataset)
+	if err != nil {
+		return "", err
+	}
+	mounted, dir, ok := strings.Cut(strings.TrimSpace(out), "\t")
+	if !ok || mounted != "yes" {
+		return "", fmt.Errorf("%s: %w", dataset, errNotMounted)
+	}
+	return dir, nil
 }
 
 func jailRunning(name string) bool {

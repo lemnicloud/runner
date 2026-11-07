@@ -48,6 +48,10 @@ type Agent struct {
 	// repoUsage is repository disk per namespace, copied into heartbeats. Reconcile writes it.
 	repoUsage map[string]api.RepoDisk
 	logs      *logCapture
+	// The namespaces' ZFS keys from the last snapshot. Only ever held in memory.
+	namespaceKeys atomic.Pointer[map[string]string]
+	// Serializes creating encryption roots: reconciles and checkouts both do.
+	rootsMu sync.Mutex
 
 	runnerID    string
 	token       string
@@ -108,6 +112,7 @@ func (a *Agent) reconcile(ctx context.Context, snap *api.WatchResponse) {
 	a.snap = snap
 	a.logs.configure(victoriaLogsURL(snap.Config))
 
+	a.reconcileNamespaceKeys(snap) // before anything that touches a namespace's data
 	a.reconcileRuntimes(ctx, snap)
 	a.reconcileQuotas(snap)
 	a.reconcileReleases(ctx, snap)

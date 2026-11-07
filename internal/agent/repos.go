@@ -42,13 +42,10 @@ func (a *Agent) gitDataset(namespaceID, serviceID string) string {
 // application the empty service dataset.
 func (a *Agent) cellRepoDataset(cell api.Cell) (string, error) {
 	if cell.Application {
-		ds := a.serviceDataset(cell.NamespaceID, cell.ServiceID)
-		if !zfsExists(ds) {
-			if _, err := run("zfs", "create", "-p", ds); err != nil {
-				return "", err
-			}
+		if err := a.ensureServiceDataset(cell.NamespaceID, cell.ServiceID); err != nil {
+			return "", err
 		}
-		return ds, nil
+		return a.serviceDataset(cell.NamespaceID, cell.ServiceID), nil
 	}
 	if ds := a.releaseDataset(cell.NamespaceID, cell.ServiceID, cell.TreeID); cell.TreeID != "" && zfsExists(ds) {
 		return ds, nil
@@ -250,11 +247,8 @@ func (a *Agent) ensureGitDataset(namespaceID, serviceID string) error {
 	if zfsExists(ds) {
 		return nil
 	}
-	parent := a.serviceDataset(namespaceID, serviceID)
-	if !zfsExists(parent) {
-		if _, err := run("zfs", "create", "-p", parent); err != nil {
-			return err
-		}
+	if err := a.ensureServiceDataset(namespaceID, serviceID); err != nil {
+		return err
 	}
 	_, err := run("zfs", "create", ds)
 	return err
@@ -263,11 +257,8 @@ func (a *Agent) ensureGitDataset(namespaceID, serviceID string) error {
 // createReleaseDataset makes the release's checkout. When the previous release's dataset
 // is here, the new one is a clone of it, so unchanged files take no extra space.
 func (a *Agent) createReleaseDataset(rel api.Release) error {
-	parent := a.serviceDataset(rel.NamespaceID, rel.ServiceID)
-	if !zfsExists(parent) {
-		if _, err := run("zfs", "create", "-p", parent); err != nil {
-			return err
-		}
+	if err := a.ensureServiceDataset(rel.NamespaceID, rel.ServiceID); err != nil {
+		return err
 	}
 	dest := a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID)
 	if zfsExists(dest) {
@@ -323,11 +314,9 @@ func (a *Agent) destroyReleaseDataset(rel api.Release) bool {
 func (a *Agent) reconcileQuotas(snap *api.WatchResponse) {
 	for _, q := range snap.Quotas {
 		ds := a.cfg.ZFSPrefix + "/repos/" + q.NamespaceID
-		if !zfsExists(ds) {
-			if _, err := run("zfs", "create", "-p", ds); err != nil {
-				a.log.Error("preparing repository storage", "namespace", q.NamespaceID, "error", err)
-				continue
-			}
+		if err := a.ensureNamespaceRoot("repos", q.NamespaceID); err != nil {
+			a.log.Error("preparing repository storage", "namespace", q.NamespaceID, "error", err)
+			continue
 		}
 		val := "none"
 		if q.Bytes != nil {

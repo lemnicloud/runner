@@ -49,7 +49,10 @@ func (a *Agent) reconcileVolume(ctx context.Context, v api.Volume) {
 		return
 	}
 	status := api.VolumeStatus{Status: "ready"}
-	err := ensureVolume(ds, v.SizeMB)
+	err := a.ensureNamespaceRoot("volumes", v.NamespaceID)
+	if err == nil {
+		err = ensureVolume(ds, v.SizeMB)
+	}
 	var shrink *volumeShrinkError
 	switch {
 	case errors.As(err, &shrink):
@@ -159,6 +162,9 @@ func (a *Agent) volumeMounts(cell api.Cell, repoDir, root string) (string, error
 			return "", &cellError{"The service's volume isn't ready yet."}
 		}
 		src, err := zfsMountpoint(ds)
+		if errors.Is(err, errNotMounted) {
+			return "", &cellError{"The service's volume isn't available yet."}
+		}
 		if err != nil {
 			return "", err
 		}

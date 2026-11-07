@@ -229,6 +229,9 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 		return err
 	}
 	repo, err := zfsMountpoint(repoDS)
+	if errors.Is(err, errNotMounted) {
+		return &cellError{"The service's files aren't available yet."}
+	}
 	if err != nil {
 		return fmt.Errorf("service repository: %w", err)
 	}
