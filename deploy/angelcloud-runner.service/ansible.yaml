@@ -16,7 +16,8 @@
     acr_pf_conf: /data/etc/pf.conf
     acr_resolver: 100.96.0.53                          # the cells' DNS resolver, on lo1
     acr_cells6: fd00:b1e5:5ed::/48                     # the cells' IPv6 prefix (NAT66); fixed, the same on every host
-    acr_ipv6: false                                    # outbound IPv6 for cells; needs a static global IPv6 address on the host
+    acr_ipv6: false                                    # outbound IPv6 for cells (set it in host.yaml, with acr_ipv6_address)
+    acr_ipv6_address: ""                               # the host's stable global IPv6 address, which cells' IPv6 is NATed to
     acr_zfs_arc_max: ""                                # bytes; set to cap the ARC (cells' memory caps can add up to all of RAM, or more)
     acr_metrics_listen: 127.0.0.1:9101                 # Prometheus exporter (GET /metrics); "" turns it off
     # This host runs the backend on loopback, so the runner uses plaintext gRPC
@@ -32,7 +33,20 @@
   # Copy the binary to bin/, put the pool's join token in join-token (0600) for the first
   # registration, then run this playbook. The pf changes are validated but not loaded:
   # reload pf yourself when it suits (see the last task).
+  #
+  # Settings for this host go in host.yaml next to this file, as YAML variables (for
+  # example acr_ipv6 and acr_ipv6_address). A deploy replaces ansible.yaml but never host.yaml.
   tasks:
+    - name: Check for host settings
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/host.yaml"
+      register: acr_host_settings
+
+    - name: Load host settings
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/host.yaml"
+      when: acr_host_settings.stat.exists
+
     # --- Files ---
     - name: Create dirs
       ansible.builtin.file:
@@ -370,6 +384,44 @@
         name: unbound
         enabled: true
 
+    # --- IPv6 egress for cells (acr_ipv6) ---
+    # Checked before the pf blocks are written, so a wrong address never reaches pf.conf.
+    # Cells' IPv6 is NATed to one named address: pf's ($ext_if) would rotate through every
+    # address on the interface, link-local and deprecated ones included.
+    # Turning acr_ipv6 off again leaves forwarding on: something else on the host may use it.
+    - name: Require the IPv6 address for cells' egress
+      ansible.builtin.assert:
+        that:
+          - acr_ipv6_address | length > 0
+        fail_msg: >-
+          acr_ipv6 needs acr_ipv6_address in host.yaml: the host's stable global IPv6 address,
+          which cells' IPv6 traffic is NATed to. Or set acr_ipv6 to false.
+      when: acr_ipv6 | bool
+
+    - name: Check the IPv6 address is on the host and usable
+      ansible.builtin.shell: |
+        ifconfig -a inet6 | grep -E "inet6 {{ acr_ipv6_address }}( |$)" \
+          | grep -vE "deprecated|tentative|duplicated|detached|temporary|%"
+      register: acr_ip6_check
+      changed_when: false
+      failed_when: acr_ip6_check.rc != 0
+      when: acr_ipv6 | bool
+
+    - name: Route IPv6 at boot
+      community.general.sysrc:
+        name: ipv6_gateway_enable
+        value: "YES"
+      when: acr_ipv6 | bool
+
+    - name: Route IPv6 now
+      ansible.builtin.shell: |
+        [ "$(sysctl -n net.inet6.ip6.forwarding)" = 1 ] && exit 0
+        sysctl net.inet6.ip6.forwarding=1 >/dev/null && exit 99
+      register: acr_ip6_forwarding
+      changed_when: acr_ip6_forwarding.rc == 99
+      failed_when: acr_ip6_forwarding.rc not in [0, 99]
+      when: acr_ipv6 | bool
+
     # --- Firewall ---
     # Translation rules must come before filter rules: this block goes right before "# filtering".
     - name: pf NAT for cells
@@ -379,7 +431,9 @@
         insertbefore: '^# filtering'
         block: |
           nat on $ext_if inet from 100.96.0.0/11 to any -> ($ext_if)
-          nat on $ext_if inet6 from {{ acr_cells6 }} to any -> ($ext_if)
+          {% if acr_ipv6 | bool %}
+          nat on $ext_if inet6 from {{ acr_cells6 }} to any -> {{ acr_ipv6_address }}
+          {% endif %}
         validate: /sbin/pfctl -nf %s
       register: acr_pf_nat
 
@@ -404,34 +458,6 @@
           pass quick on angelnet
         validate: /sbin/pfctl -nf %s
       register: acr_pf_cells
-
-    # --- IPv6 egress for cells (acr_ipv6) ---
-    # The pf lines above are the same either way; this turns on routing and the runner's setting.
-    # Turning acr_ipv6 off again leaves forwarding on: something else on the host may use it.
-    - name: Require a global IPv6 address for cells' egress
-      ansible.builtin.assert:
-        that:
-          - ansible_facts.get('default_ipv6', {}).get('address', '') | length > 0
-          - not (ansible_facts['default_ipv6']['address'] | lower).startswith('fe80:')
-        fail_msg: >-
-          acr_ipv6 needs an IPv6 default route and a static global IPv6 address on the
-          outbound interface (cells' IPv6 traffic is NATed to it). Configure one, or set acr_ipv6 to false.
-      when: acr_ipv6 | bool
-
-    - name: Route IPv6 at boot
-      community.general.sysrc:
-        name: ipv6_gateway_enable
-        value: "YES"
-      when: acr_ipv6 | bool
-
-    - name: Route IPv6 now
-      ansible.builtin.shell: |
-        [ "$(sysctl -n net.inet6.ip6.forwarding)" = 1 ] && exit 0
-        sysctl net.inet6.ip6.forwarding=1 >/dev/null && exit 99
-      register: acr_ip6_forwarding
-      changed_when: acr_ip6_forwarding.rc == 99
-      failed_when: acr_ip6_forwarding.rc not in [0, 99]
-      when: acr_ipv6 | bool
 
     # --- Runner ---
     - name: Check registration
