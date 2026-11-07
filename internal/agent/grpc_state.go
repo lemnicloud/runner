@@ -123,7 +123,8 @@ func releaseFromProto(rel *runnerv1.Release) (api.Release, error) {
 		SourceCode: rel.GetSourceCode(), Status: status, KeepPaths: append([]string(nil), rel.GetKeepPaths()...),
 		BuildScript: rel.GetBuildScript(), RootDir: rel.GetRootDir(), RuntimeVersion: rel.GetRuntimeVersionId(),
 		BuildEnv: copyStrings(rel.GetBuildEnv()), BuildResources: append(json.RawMessage(nil), rel.GetBuildResourcesJson()...),
-		CloneFrom: rel.GetCloneFrom(),
+		CloneFrom:   rel.GetCloneFrom(),
+		GitUsername: rel.GetGitUsername(), GitPassword: rel.GetGitPassword(), GitSSHKey: rel.GetGitSshKey(),
 	}, nil
 }
 

@@ -188,8 +188,13 @@ func (a *Agent) checkout(ctx context.Context, rel api.Release) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	auth, cleanup, err := a.gitAuth(rel)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
 	git := func(args ...string) (string, error) {
-		return runContext(ctx, "git", append([]string{"--git-dir", gitDir, "--work-tree", dir,
+		return runContextEnv(ctx, auth, "git", append([]string{"--git-dir", gitDir, "--work-tree", dir,
 			"-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)...)
 	}
 
@@ -199,8 +204,8 @@ func (a *Agent) checkout(ctx context.Context, rel api.Release) (string, error) {
 		return "", err
 	}
 
-	// The URL may carry credentials (https://user:token@host/repo.git). It is passed to
-	// each fetch and never stored: no remote is configured, so nothing contains it.
+	// No remote is configured: the URL is passed to each fetch, and credentials come from
+	// the environment gitAuth sets up for this checkout only.
 	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
 		if _, err := git("init", "--quiet"); err != nil {
 			return "", err
@@ -453,6 +458,9 @@ func (a *Agent) reconcileNamespaceDrops(snap *api.WatchResponse) {
 		for _, kind := range []string{"repos", "volumes"} {
 			a.dropEmptyRoot(a.cfg.ZFSPrefix+"/"+kind+"/"+namespaceID, namespaceID)
 		}
+		if a.cfg.KnownHostsDir != "" {
+			_ = os.Remove(a.knownHostsFile(namespaceID))
+		}
 	}
 }
 
@@ -569,13 +577,18 @@ func fetchReason(out string) string {
 	switch {
 	case strings.Contains(s, "authentication failed"), strings.Contains(s, "could not read username"),
 		strings.Contains(s, "error: 401"), strings.Contains(s, "error: 403"):
-		return "Authentication failed. Check the access token in the repository URL."
+		return "Authentication failed. Check the repository's credentials."
+	case strings.Contains(s, "remote host identification has changed"), strings.Contains(s, "host key verification failed"):
+		return "The repository host's identity changed since it was first trusted. Contact your administrator if you expected this."
+	case strings.Contains(s, "permission denied (publickey"):
+		return "Access denied. Add the secret's public key to the repository as a deploy key."
 	case strings.Contains(s, "not found"), strings.Contains(s, "error: 404"), strings.Contains(s, "does not appear to be a git repository"):
-		return "Repository not found. Check the URL, and include an access token if the repository is private."
+		return "Repository not found. Check the URL, and add credentials if the repository is private."
 	case strings.Contains(s, "certificate"), strings.Contains(s, "ssl"):
 		return "The repository host's certificate couldn't be verified."
 	case strings.Contains(s, "could not resolve host"), strings.Contains(s, "failed to connect"),
-		strings.Contains(s, "connection refused"), strings.Contains(s, "timed out"):
+		strings.Contains(s, "connection refused"), strings.Contains(s, "timed out"),
+		strings.Contains(s, "could not resolve hostname"), strings.Contains(s, "connection closed"):
 		return "The repository host couldn't be reached."
 	}
 	return "The repository couldn't be fetched."

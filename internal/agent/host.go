@@ -37,7 +37,16 @@ func runInput(stdin, name string, args ...string) (string, error) {
 // runContext is run with a deadline: the command and what it started (git's HTTP helper, for
 // one) are killed when ctx ends.
 func runContext(ctx context.Context, name string, args ...string) (string, error) {
+	return runContextEnv(ctx, nil, name, args...)
+}
+
+// runContextEnv is runContext with variables added to the runner's environment. They stay
+// off the command line, and out of the error.
+func runContextEnv(ctx context.Context, env []string, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second

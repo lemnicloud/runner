@@ -130,11 +130,11 @@ func TestRedactURLs(t *testing.T) {
 
 func TestCheckoutMessage(t *testing.T) {
 	cases := map[string]error{
-		"Authentication failed. Check the access token in the repository URL.":                           &fetchError{reason: fetchReason("remote: unauthorized\nfatal: Authentication failed for 'https://h/r.git/'"), err: errors.New("git -C /zroot/x fetch")},
-		"Repository not found. Check the URL, and include an access token if the repository is private.": &fetchError{reason: fetchReason("fatal: repository 'https://h/r.git/' not found"), err: errors.New("x")},
-		"The repository host couldn't be reached.":                                                       &fetchError{reason: fetchReason("fatal: unable to access 'https://h/r.git/': Could not resolve host: h"), err: errors.New("x")},
-		"No branch, tag or commit named dev in the repository.":                                          fmt.Errorf("wrapped: %w", &refError{ref: "dev"}),
-		"The checkout couldn't be prepared. If this keeps happening, contact your administrator.":        errors.New("zfs create -p zroot/angelcloud/repos/x: exit status 1"),
+		"Authentication failed. Check the repository's credentials.":                              &fetchError{reason: fetchReason("remote: unauthorized\nfatal: Authentication failed for 'https://h/r.git/'"), err: errors.New("git -C /zroot/x fetch")},
+		"Repository not found. Check the URL, and add credentials if the repository is private.":  &fetchError{reason: fetchReason("fatal: repository 'https://h/r.git/' not found"), err: errors.New("x")},
+		"The repository host couldn't be reached.":                                                &fetchError{reason: fetchReason("fatal: unable to access 'https://h/r.git/': Could not resolve host: h"), err: errors.New("x")},
+		"No branch, tag or commit named dev in the repository.":                                   fmt.Errorf("wrapped: %w", &refError{ref: "dev"}),
+		"The checkout couldn't be prepared. If this keeps happening, contact your administrator.": errors.New("zfs create -p zroot/angelcloud/repos/x: exit status 1"),
 	}
 	for want, err := range cases {
 		if got := checkoutMessage(err); got != want {

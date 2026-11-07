@@ -24,6 +24,8 @@ type Config struct {
 	// Generated jail.conf, fstab and rctl files live here. Cell environment files and the
 	// syslog socket stay on /var/run/angel tmpfs.
 	JailConfDir string `json:"jail_conf_dir"`
+	// SSH host keys of repository hosts, trusted on first use: one file per namespace.
+	KnownHostsDir string `json:"known_hosts_dir"`
 	// Address for the Prometheus exporter (/metrics), for example 127.0.0.1:9101. Empty
 	// turns it off. Its series carry namespace and service IDs: keep it off public networks.
 	MetricsListen string `json:"metrics_listen"`
@@ -48,6 +50,7 @@ func LoadConfig(path string) (*Config, error) {
 		DNSConfFile:     "/var/unbound/conf.d/angel-networks.conf",
 		DNSControl:      "local-unbound-control",
 		JailConfDir:     "/var/db/angel/jails",
+		KnownHostsDir:   "/var/db/angelcloud/known_hosts",
 	}
 	if err := json.Unmarshal(b, c); err != nil {
 		return nil, err
