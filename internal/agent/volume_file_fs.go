@@ -198,7 +198,7 @@ func textContents(file *os.File) ([]byte, error) {
 		return nil, failFile(413, "Text editing is limited to 2 MiB.")
 	}
 	if !utf8.Valid(b) || strings.ContainsRune(string(b), 0) {
-		return nil, failFile(415, "This isn't a UTF-8 text file. Download it instead.")
+		return nil, failFile(415, "Cannot edit this file.")
 	}
 	return b, nil
 }
