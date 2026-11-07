@@ -437,9 +437,11 @@ func TestIPv6OnHost(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := after[epair(ntIndex)+"a"].out - before[epair(ntIndex)+"a"].out
-		t.Logf("downloaded over IPv6 at %.1f Mbit/s; the cell's receive counter went up %d bytes", rate, got)
-		if rate <= 0 || got < 1<<20 {
-			t.Errorf("counter went up %d bytes for an IPv6 download at %.1f Mbit/s", got, rate)
+		// The rate is -1 when the download ends before the measuring window does (a fast
+		// link); only the bytes matter here.
+		t.Logf("downloaded over IPv6 (%.1f Mbit/s); the cell's receive counter went up %d bytes", rate, got)
+		if got < 1<<20 {
+			t.Errorf("counter went up only %d bytes for an IPv6 download", got)
 		}
 	})
 
