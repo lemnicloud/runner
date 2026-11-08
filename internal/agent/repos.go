@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"angelcloud/backend/api"
@@ -571,10 +572,26 @@ type fetchError struct {
 func (e *fetchError) Error() string { return e.err.Error() }
 func (e *fetchError) Unwrap() error { return e.err }
 
+// repoStorageFull is what the service's owner sees when the namespace's repository quota, or
+// the disk itself, has no room for a fetch or a checkout.
+const repoStorageFull = "This namespace has run out of repository storage. Make the repository smaller, or ask your administrator for a higher limit."
+
+// outOfSpace says whether a git or system error is the quota or the disk running out. Git only
+// gives the system's text, which FreeBSD spells "Disc quota exceeded" and Linux "Disk".
+func outOfSpace(err error, out string) bool {
+	if err != nil && (errors.Is(err, syscall.EDQUOT) || errors.Is(err, syscall.ENOSPC)) {
+		return true
+	}
+	s := strings.ToLower(out)
+	return strings.Contains(s, "disc quota exceeded") || strings.Contains(s, "disk quota exceeded") || strings.Contains(s, "no space left on device")
+}
+
 // fetchReason explains git's fetch output in terms of the repository URL.
 func fetchReason(out string) string {
 	s := strings.ToLower(out)
 	switch {
+	case outOfSpace(nil, out):
+		return repoStorageFull
 	case strings.Contains(s, "authentication failed"), strings.Contains(s, "could not read username"),
 		strings.Contains(s, "error: 401"), strings.Contains(s, "error: 403"):
 		return "Authentication failed. Check the repository's credentials."
@@ -604,6 +621,8 @@ func checkoutMessage(err error) string {
 		return fe.reason
 	case errors.As(err, &re):
 		return "No branch, tag or commit named " + re.ref + " in the repository."
+	case outOfSpace(err, err.Error()):
+		return repoStorageFull
 	}
 	return "The checkout couldn't be prepared. If this keeps happening, contact your administrator."
 }

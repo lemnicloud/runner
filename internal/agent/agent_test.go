@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -139,6 +140,17 @@ func TestCheckoutMessage(t *testing.T) {
 	for want, err := range cases {
 		if got := checkoutMessage(err); got != want {
 			t.Errorf("checkoutMessage(%v) = %q, want %q", err, got, want)
+		}
+	}
+	// Out of room, as git reports it on FreeBSD and Linux, and as a system error.
+	for _, err := range []error{
+		errors.New("git --git-dir /angelcloud/repos/n/s/git checkout --force --detach 28fc02b: exit status 128: error: unable to create file a.png: Disc quota exceeded"),
+		&fetchError{reason: fetchReason("error: unable to write file: Disk quota exceeded\nfatal: index-pack failed"), err: errors.New("x")},
+		&fetchError{reason: fetchReason("fatal: write error: No space left on device"), err: errors.New("x")},
+		fmt.Errorf("writing the source: %w", &os.PathError{Op: "write", Path: "/x", Err: syscall.EDQUOT}),
+	} {
+		if got := checkoutMessage(err); got != repoStorageFull {
+			t.Errorf("checkoutMessage(%v) = %q", err, got)
 		}
 	}
 }
