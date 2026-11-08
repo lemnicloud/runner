@@ -221,16 +221,9 @@ func (a *Agent) checkout(ctx context.Context, rel api.Release) (string, error) {
 		return "", &fetchError{reason: reason, err: err}
 	}
 
-	// The ref may be a branch, a tag or a commit.
-	var sha string
-	for _, candidate := range []string{"refs/remotes/origin/" + rel.Ref, "refs/tags/" + rel.Ref, rel.Ref} {
-		if out, err := git("rev-parse", "--verify", "--quiet", candidate+"^{commit}"); err == nil {
-			sha = strings.TrimSpace(out)
-			break
-		}
-	}
-	if sha == "" {
-		return "", &refError{ref: rel.Ref}
+	sha, err := resolveRef(git, rel)
+	if err != nil {
+		return "", err
 	}
 	if _, err := git("checkout", "--force", "--detach", sha); err != nil {
 		return "", err
@@ -561,6 +554,40 @@ func (a *Agent) reconcileServiceDrops(snap *api.WatchResponse) {
 
 type refError struct{ ref string }
 
+// resolveRef is the commit a release checks out, after the fetch. The ref may be a branch, a
+// tag or a commit. A pinned commit is checked out exactly, fetched by its hash if no branch has
+// it any more, and is never looked up as a branch or tag.
+func resolveRef(git func(args ...string) (string, error), rel api.Release) (string, error) {
+	if rel.Commit != "" {
+		sha := ""
+		for attempt := 0; attempt < 2 && sha != rel.Commit; attempt++ {
+			if attempt == 1 {
+				if _, err := git("-c", "credential.helper=", "fetch", "--no-tags", rel.RepoURL, rel.Commit); err != nil {
+					break
+				}
+			}
+			if out, err := git("rev-parse", "--verify", "--quiet", "--end-of-options", rel.Commit+"^{commit}"); err == nil {
+				sha = strings.TrimSpace(out)
+			}
+		}
+		if sha != rel.Commit {
+			return "", &commitError{commit: rel.Commit}
+		}
+		return sha, nil
+	}
+	for _, candidate := range []string{"refs/remotes/origin/" + rel.Ref, "refs/tags/" + rel.Ref, rel.Ref} {
+		if out, err := git("rev-parse", "--verify", "--quiet", candidate+"^{commit}"); err == nil {
+			return strings.TrimSpace(out), nil
+		}
+	}
+	return "", &refError{ref: rel.Ref}
+}
+
+// commitError is a pinned commit the repository doesn't have.
+type commitError struct{ commit string }
+
+func (e *commitError) Error() string { return "unknown commit " + e.commit }
+
 func (e *refError) Error() string { return "unknown ref " + e.ref }
 
 // fetchError is a failed fetch, with a reason the service's owner can act on.
@@ -616,11 +643,14 @@ func fetchReason(out string) string {
 func checkoutMessage(err error) string {
 	var fe *fetchError
 	var re *refError
+	var ce *commitError
 	switch {
 	case errors.As(err, &fe):
 		return fe.reason
 	case errors.As(err, &re):
 		return "No branch, tag or commit named " + re.ref + " in the repository."
+	case errors.As(err, &ce):
+		return "Commit " + ce.commit[:min(12, len(ce.commit))] + " isn't in the repository. It may have been removed by a force push."
 	case outOfSpace(err, err.Error()):
 		return repoStorageFull
 	}
