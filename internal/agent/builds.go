@@ -30,11 +30,11 @@ func (a *Agent) buildDataset(releaseID string) string {
 
 // startBuild reserves an address for a release's build and runs it in the background, so a
 // long build never holds up the rest of the runner. Called with a.mu held.
-func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api.Release, sha, checkout string) {
+func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api.Release, sha, checkout string, refs refCheck) {
 	fail := func(msg string) {
 		a.done[rel.ID] = true
 		gone := a.destroyReleaseDataset(rel)
-		a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "failed", Error: msg, DatasetGone: gone})
+		a.report(ctx, "/internal/releases/"+rel.ID+"/status", refs.apply(api.ReleaseStatus{Status: "failed", Error: msg, DatasetGone: gone}))
 	}
 	var rv *api.RuntimeVersion
 	for i := range snap.Runtimes {
@@ -57,7 +57,7 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 	}
 	a.state.Builds[rel.ID] = index
 	a.building[rel.ID] = rel.ServiceID
-	a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "building", CommitSHA: sha})
+	a.report(ctx, "/internal/releases/"+rel.ID+"/status", refs.apply(api.ReleaseStatus{Status: "building", CommitSHA: sha}))
 	a.log.Info("building", "service", rel.ServiceID, "release", rel.ID, "commit", short(sha))
 
 	subnet := snap.Runner.JailSubnet

@@ -42,6 +42,11 @@ type Agent struct {
 	building map[string]string
 	// Limits checkouts running at once.
 	checkoutSlots chan struct{}
+	// One lock per Git object store (a service id): a checkout updates its refs, HEAD and
+	// index, so a family's checkouts into a shared store take turns.
+	gitStores sync.Map
+	// Volumes being filled with another volume's files, by id.
+	volumeCopies sync.Map
 	// What /metrics reports on, as of the last reconcile.
 	metricsTargets atomic.Pointer[metricsTargets]
 	// Object set IDs of the datasets /metrics reads IO from, by dataset. Reconcile only.

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -92,7 +93,7 @@ func (a *Agent) reconcileReleases(ctx context.Context, snap *api.WatchResponse) 
 func (a *Agent) runCheckout(ctx context.Context, snap *api.WatchResponse, rel api.Release) {
 	a.checkoutSlots <- struct{}{}
 	checkoutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkoutTimeout)
-	sha, err := a.prepareRelease(checkoutCtx, rel)
+	sha, refs, err := a.prepareRelease(checkoutCtx, rel)
 	cancel()
 	<-a.checkoutSlots
 
@@ -102,7 +103,7 @@ func (a *Agent) runCheckout(ctx context.Context, snap *api.WatchResponse, rel ap
 	fail := func(err error) {
 		a.done[rel.ID] = true
 		gone := a.destroyReleaseDataset(rel)
-		a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "failed", Error: checkoutMessage(err), DatasetGone: gone})
+		a.report(ctx, "/internal/releases/"+rel.ID+"/status", refs.apply(api.ReleaseStatus{Status: "failed", Error: checkoutMessage(err), DatasetGone: gone}))
 	}
 	if err != nil {
 		a.log.Error("checkout failed", "release", rel.ID, "error", redactURLs(err.Error()))
@@ -116,18 +117,36 @@ func (a *Agent) runCheckout(ctx context.Context, snap *api.WatchResponse, rel ap
 			fail(err)
 			return
 		}
-		a.startBuild(ctx, snap, rel, sha, checkout)
+		a.startBuild(ctx, snap, rel, sha, checkout, refs)
 		return
 	}
 	a.done[rel.ID] = true
-	a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "ready", CommitSHA: sha})
+	a.report(ctx, "/internal/releases/"+rel.ID+"/status", refs.apply(api.ReleaseStatus{Status: "ready", CommitSHA: sha}))
 }
 
-func (a *Agent) prepareRelease(ctx context.Context, rel api.Release) (string, error) {
+// refCheck is what a fetch found of the branches a family deploys.
+type refCheck struct {
+	checked bool
+	missing []string
+}
+
+func (r refCheck) apply(s api.ReleaseStatus) api.ReleaseStatus {
+	s.RefsChecked, s.MissingRefs = r.checked, r.missing
+	return s
+}
+
+func (a *Agent) prepareRelease(ctx context.Context, rel api.Release) (string, refCheck, error) {
 	if rel.SourceFilename != "" {
-		return a.writeEditorSource(rel)
+		sha, err := a.writeEditorSource(rel)
+		return sha, refCheck{}, err
 	}
 	return a.checkout(ctx, rel)
+}
+
+// gitStoreLock is the lock for one Git object store.
+func (a *Agent) gitStoreLock(serviceID string) *sync.Mutex {
+	l, _ := a.gitStores.LoadOrStore(serviceID, &sync.Mutex{})
+	return l.(*sync.Mutex)
 }
 
 // writeEditorSource materializes a single-file release in the same checkout dataset Git
@@ -174,24 +193,32 @@ func resetEditorCheckout(dir, filename, code string, keepPaths []string) error {
 	return os.WriteFile(filepath.Join(dir, filename), []byte(code), 0o644)
 }
 
-func (a *Agent) checkout(ctx context.Context, rel api.Release) (string, error) {
-	if err := a.ensureGitDataset(rel.NamespaceID, rel.ServiceID); err != nil {
-		return "", err
+// checkout fetches the repository into the store of the release's family (a branch uses its
+// parent's, so the repository is fetched once per runner), then checks the release out into
+// its own dataset. It reports which of the family's branches the fetch didn't find.
+func (a *Agent) checkout(ctx context.Context, rel api.Release) (string, refCheck, error) {
+	store := rel.GitStoreService()
+	lock := a.gitStoreLock(store)
+	lock.Lock()
+	defer lock.Unlock()
+	var refs refCheck
+	if err := a.ensureGitDataset(rel.NamespaceID, store); err != nil {
+		return "", refs, err
 	}
 	if err := a.createReleaseDataset(rel); err != nil {
-		return "", err
+		return "", refs, err
 	}
 	dir, err := zfsMountpoint(a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID))
 	if err != nil {
-		return "", err
+		return "", refs, err
 	}
-	gitDir, err := zfsMountpoint(a.gitDataset(rel.NamespaceID, rel.ServiceID))
+	gitDir, err := zfsMountpoint(a.gitDataset(rel.NamespaceID, store))
 	if err != nil {
-		return "", err
+		return "", refs, err
 	}
 	auth, cleanup, err := a.gitAuth(rel)
 	if err != nil {
-		return "", err
+		return "", refs, err
 	}
 	defer cleanup()
 	git := func(args ...string) (string, error) {
@@ -202,14 +229,14 @@ func (a *Agent) checkout(ctx context.Context, rel api.Release) (string, error) {
 	// A checkout clones the previous release, whose build could write anything here. Whatever
 	// is called .git is removed, never read: git run as root with that config runs its commands.
 	if err := os.RemoveAll(filepath.Join(dir, ".git")); err != nil {
-		return "", err
+		return "", refs, err
 	}
 
 	// No remote is configured: the URL is passed to each fetch, and credentials come from
 	// the environment gitAuth sets up for this checkout only.
 	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
 		if _, err := git("init", "--quiet"); err != nil {
-			return "", err
+			return "", refs, err
 		}
 	}
 	if out, err := git("-c", "credential.helper=", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60",
@@ -218,15 +245,17 @@ func (a *Agent) checkout(ctx context.Context, rel api.Release) (string, error) {
 		if ctx.Err() != nil {
 			reason = "The repository took too long to fetch."
 		}
-		return "", &fetchError{reason: reason, err: err}
+		return "", refs, &fetchError{reason: reason, err: err}
 	}
+	// The fetch prunes, so the store's branches and tags are the repository's.
+	refs = missingRefs(git, rel.WatchRefs)
 
 	sha, err := resolveRef(git, rel)
 	if err != nil {
-		return "", err
+		return "", refs, err
 	}
 	if _, err := git("checkout", "--force", "--detach", sha); err != nil {
-		return "", err
+		return "", refs, err
 	}
 	// Volume mount points are untracked directories in the checkout; git clean keeps them.
 	clean := []string{"clean", "-ffdx"}
@@ -234,10 +263,23 @@ func (a *Agent) checkout(ctx context.Context, rel api.Release) (string, error) {
 		clean = append(clean, "-e", "/"+p)
 	}
 	if _, err := git(clean...); err != nil {
-		return "", err
+		return "", refs, err
 	}
 	a.promoteRelease(rel)
-	return sha, nil
+	return sha, refs, nil
+}
+
+// missingRefs is which of refs the fetched store has as neither a branch nor a tag.
+func missingRefs(git func(args ...string) (string, error), refs []string) refCheck {
+	out := refCheck{checked: true}
+	for _, ref := range refs {
+		branch, _ := git("rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+ref)
+		tag, _ := git("rev-parse", "--verify", "--quiet", "refs/tags/"+ref)
+		if strings.TrimSpace(branch) == "" && strings.TrimSpace(tag) == "" {
+			out.missing = append(out.missing, ref)
+		}
+	}
+	return out
 }
 
 // ensureGitDataset makes the service's git object store.

@@ -67,6 +67,7 @@ func snapshotFromProto(s *runnerv1.Snapshot, runnerID string) (*api.WatchRespons
 		out.Volumes = append(out.Volumes, api.Volume{
 			ID: v.GetId(), NamespaceID: v.GetNamespaceId(), SizeMB: int(v.GetSizeMb()),
 			ServiceID: v.GetServiceId(), DesiredState: v.GetDesiredState(), S3: v.GetS3(), Public: v.GetPublic(),
+			CopyFrom: v.GetCopyFromVolumeId(),
 		})
 	}
 	for _, q := range s.GetQuotas() {
@@ -125,6 +126,7 @@ func releaseFromProto(rel *runnerv1.Release) (api.Release, error) {
 		BuildEnv: copyStrings(rel.GetBuildEnv()), BuildResources: append(json.RawMessage(nil), rel.GetBuildResourcesJson()...),
 		CloneFrom:   rel.GetCloneFrom(),
 		GitUsername: rel.GetGitUsername(), GitPassword: rel.GetGitPassword(), GitSSHKey: rel.GetGitSshKey(),
+		GitStore: rel.GetGitStoreServiceId(), WatchRefs: append([]string(nil), rel.GetWatchRefs()...),
 	}, nil
 }
 

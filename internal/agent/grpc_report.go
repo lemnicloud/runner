@@ -93,7 +93,8 @@ func statusReport(path string, body any) (*runnerv1.StatusReport, string, error)
 		if !ok {
 			return nil, "", fmt.Errorf("release report has the wrong type")
 		}
-		rep := &runnerv1.ReleaseReport{ReleaseId: id, CommitSha: status.CommitSHA, Error: status.Error, DatasetGone: status.DatasetGone}
+		rep := &runnerv1.ReleaseReport{ReleaseId: id, CommitSha: status.CommitSHA, Error: status.Error, DatasetGone: status.DatasetGone,
+			RefsChecked: status.RefsChecked, MissingRefs: append([]string(nil), status.MissingRefs...)}
 		if status.Status != "" || !status.DatasetGone {
 			state, err := releaseStateProto(status.Status)
 			if err != nil {

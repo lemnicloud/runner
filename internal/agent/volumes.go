@@ -48,6 +48,10 @@ func (a *Agent) reconcileVolume(ctx context.Context, v api.Volume) {
 		a.report(ctx, "/internal/volumes/"+v.ID+"/status", api.VolumeStatus{Destroyed: true})
 		return
 	}
+	// A volume made as a copy is ready only once its files are in.
+	if v.CopyFrom != "" && !a.reconcileVolumeCopy(ctx, v, ds) {
+		return
+	}
 	status := api.VolumeStatus{Status: "ready"}
 	err := a.ensureNamespaceRoot("volumes", v.NamespaceID)
 	if err == nil {
@@ -108,12 +112,17 @@ func (a *Agent) noteUnknownVolumes(snap *api.WatchResponse) {
 	}
 }
 
-// ensureVolume creates a volume's dataset, or brings its size up to date.
-func ensureVolume(ds string, sizeMB int) error {
+// ensureVolume creates a volume's dataset, or brings its size up to date. props are ZFS
+// properties, as name=value, set as the dataset is created.
+func ensureVolume(ds string, sizeMB int, props ...string) error {
 	quota := strconv.FormatInt(int64(sizeMB)<<20, 10)
 	if !zfsExists(ds) {
 		// exec=off: files written at run time (uploads, caches) are data, never programs.
-		if _, err := run("zfs", "create", "-p", "-o", "refquota="+quota, "-o", "exec=off", "-o", "setuid=off", ds); err != nil {
+		args := []string{"create", "-p", "-o", "refquota=" + quota, "-o", "exec=off", "-o", "setuid=off"}
+		for _, p := range props {
+			args = append(args, "-o", p)
+		}
+		if _, err := run("zfs", append(args, ds)...); err != nil {
 			return err
 		}
 		dir, err := zfsMountpoint(ds)

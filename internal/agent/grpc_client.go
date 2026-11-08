@@ -151,6 +151,8 @@ func (a *Agent) grpcSession(ctx context.Context) error {
 			runnerv1.Capability_CAPABILITY_DESIRED_STATE,
 			runnerv1.Capability_CAPABILITY_FILES,
 			runnerv1.Capability_CAPABILITY_SHELL,
+			runnerv1.Capability_CAPABILITY_GIT_PROBE,
+			runnerv1.Capability_CAPABILITY_VOLUME_COPY,
 		},
 	}}}); err != nil {
 		return err
@@ -266,6 +268,8 @@ func (a *Agent) controlRead(ctx context.Context, stream runnerv1.Runner_ConnectC
 			go a.runGRPCFile(ctx, msg.GetFileOperation())
 		case msg.GetOpenShell() != nil:
 			go a.runGRPCShell(ctx, msg.GetOpenShell())
+		case msg.GetGitProbe() != nil:
+			go a.runGitProbe(ctx, msg.GetGitProbe())
 		case msg.GetCancel() != nil:
 			a.cancelFile(msg.GetCancel().GetRequestId())
 		case msg.GetDrain() != nil:
