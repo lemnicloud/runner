@@ -23,7 +23,7 @@ func (a *Agent) runGRPCFile(parent context.Context, op *runnerv1.FileOperation) 
 	if op.GetDeadlineUnixMs() > 0 {
 		deadline := time.UnixMilli(op.GetDeadlineUnixMs())
 		var stop context.CancelFunc
-		if op.GetOp() == runnerv1.FileOp_FILE_OP_UPLOAD || op.GetOp() == runnerv1.FileOp_FILE_OP_DOWNLOAD {
+		if streamsBody(op) || op.GetOp() == runnerv1.FileOp_FILE_OP_DOWNLOAD {
 			// A transfer has until the deadline to start, then ends only after FileIdle with no
 			// bytes moving: a large upload or download may take far longer than that in all.
 			ctx, stop = withIdleDeadline(ctx, deadline, api.FileIdle)
@@ -49,15 +49,24 @@ func (a *Agent) runGRPCFile(parent context.Context, op *runnerv1.FileOperation) 
 	} else {
 		resp = a.execGRPCFile(ctx, offer, op)
 	}
-	if op.GetOp() != runnerv1.FileOp_FILE_OP_DOWNLOAD && op.GetOp() != runnerv1.FileOp_FILE_OP_UPLOAD {
+	// A transfer reports its result on its Transfer stream.
+	if op.GetOp() != runnerv1.FileOp_FILE_OP_DOWNLOAD && !streamsBody(op) {
 		a.sendFileResult(ctx, op, resp)
 	}
 }
 
+// streamsBody reports whether an operation's bytes arrive over Transfer: a whole-file upload, or
+// one part of a multipart upload. A part copied from another file (with a destination) doesn't.
+func streamsBody(op *runnerv1.FileOperation) bool {
+	return op.GetOp() == runnerv1.FileOp_FILE_OP_UPLOAD || (op.GetOp() == runnerv1.FileOp_FILE_OP_PART && op.GetDestination() == "")
+}
+
 func (a *Agent) execGRPCFile(ctx context.Context, offer api.FileOffer, op *runnerv1.FileOperation) api.FileResponse {
-	switch op.GetOp() {
-	case runnerv1.FileOp_FILE_OP_UPLOAD:
+	if streamsBody(op) {
+		// executeFile writes the streamed body as a whole file or as one part, by its op.
 		return a.grpcUpload(ctx, offer, op)
+	}
+	switch op.GetOp() {
 	case runnerv1.FileOp_FILE_OP_DOWNLOAD:
 		a.grpcDownload(ctx, offer, op)
 		return api.FileResponse{Status: 200}

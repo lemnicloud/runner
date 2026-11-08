@@ -79,7 +79,8 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 			if err != nil {
 				return api.FileResponse{}, err
 			}
-			err = staged.publish(true)
+			// S3 always replaces; the file browser replaces only when asked.
+			err = staged.publish(req.Replace)
 			unlock()
 			if err != nil {
 				return api.FileResponse{}, err
