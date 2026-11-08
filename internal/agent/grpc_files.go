@@ -21,8 +21,15 @@ func (a *Agent) runGRPCFile(parent context.Context, op *runnerv1.FileOperation) 
 	}
 	defer a.fileStops.Delete(op.GetRequestId())
 	if op.GetDeadlineUnixMs() > 0 {
+		deadline := time.UnixMilli(op.GetDeadlineUnixMs())
 		var stop context.CancelFunc
-		ctx, stop = context.WithDeadline(ctx, time.UnixMilli(op.GetDeadlineUnixMs()))
+		if op.GetOp() == runnerv1.FileOp_FILE_OP_UPLOAD || op.GetOp() == runnerv1.FileOp_FILE_OP_DOWNLOAD {
+			// A transfer has until the deadline to start, then ends only after FileIdle with no
+			// bytes moving: a large upload or download may take far longer than that in all.
+			ctx, stop = withIdleDeadline(ctx, deadline, api.FileIdle)
+		} else {
+			ctx, stop = context.WithDeadline(ctx, deadline)
+		}
 		defer stop()
 	}
 	offer, err := offerFromProto(op)
@@ -120,6 +127,7 @@ func readUpload(ctx context.Context, stream runnerv1.Runner_TransferClient, pw *
 			if _, err := pw.Write(chunk.GetData()); err != nil {
 				return err
 			}
+			touchIdle(ctx)
 			off += uint64(len(chunk.GetData()))
 			continue
 		}
@@ -217,6 +225,7 @@ func (a *Agent) grpcDownload(ctx context.Context, offer api.FileOffer, op *runne
 			if sendErr := stream.Send(&runnerv1.TransferRunner{Body: &runnerv1.TransferRunner_Chunk{Chunk: &runnerv1.TransferChunk{Offset: off, Data: chunk}}}); sendErr != nil {
 				return
 			}
+			touchIdle(ctx)
 			off += uint64(n)
 			left -= int64(n)
 		}
