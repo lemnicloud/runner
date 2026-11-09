@@ -43,42 +43,91 @@ func (a *Agent) templateDataset(rv api.RuntimeVersion) (dataset, snapshot string
 
 // reconcileRuntimes builds queued runtime versions for this runner's pool.
 func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) {
+	seen := map[string]bool{}
 	for _, rv := range snap.Runtimes {
-		if rv.Status == "retired" {
+		seen[rv.ID] = true
+		ds, snapshot := a.templateDataset(rv)
+		_, failed := a.runtimeBuildFailed[rv.ID]
+		switch runtimePass(rv, failed, zfsExists(snapshot), a.parentSnapshotLocal(rv)) {
+		case "retire", "skip", "wait":
 			continue
-		}
-		_, snapshot := a.templateDataset(rv)
-		if zfsExists(snapshot) {
-			if rv.Status != "ready" {
-				a.reportRuntime(ctx, rv, "ready")
-			}
+		case "cleanup":
+			a.destroyFailedRuntime(rv.ID, ds)
 			continue
-		}
-		if rv.Status == "ready" {
-			continue // built by another runner in the pool; copying it over comes with multi-host
-		}
-		// A child waits until the parent snapshot is on this machine. Reporting a
-		// failure would drop it from the queue before the base is ready.
-		if runtimeDatasetAction(rv, a.parentSnapshotLocal(rv)) == "wait" {
+		case "ready":
+			a.reportRuntime(ctx, rv, "ready")
 			continue
 		}
 		a.log.Info("building runtime version", "runtime", rv.Runtime, "version", rv.Version)
 		if err := a.buildTemplate(ctx, snap.Runner.ID, rv); err != nil {
-			a.log.Error("runtime build failed", "runtime", rv.Runtime, "version", rv.Version, "runtime_version", rv.ID, "error", err)
-			ds, _ := a.templateDataset(rv)
-			if zfsExists(ds) {
-				if _, derr := run("zfs", "destroy", "-r", ds); derr != nil {
-					a.log.Error("removing a failed runtime build", "runtime", rv.Runtime, "version", rv.Version, "error", derr)
-					continue
-				}
+			if ctx.Err() != nil {
+				return
 			}
-			a.reportRuntime(ctx, rv, "failed")
+			a.log.Error("runtime build failed", "runtime", rv.Runtime, "version", rv.Version, "runtime_version", rv.ID, "error", err)
+			a.failRuntimeBuild(ctx, rv, ds)
 			continue
 		}
+		delete(a.runtimeBuildFailed, rv.ID)
 		a.reportRuntime(ctx, rv, "ready")
 		a.log.Info("runtime version ready", "runtime", rv.Runtime, "version", rv.Version)
 	}
+	for id, ds := range a.runtimeBuildFailed {
+		if seen[id] {
+			continue
+		}
+		if a.destroyFailedRuntime(id, ds) {
+			delete(a.runtimeBuildFailed, id)
+		}
+	}
 	a.destroyRetiredRuntimes(ctx, snap)
+}
+
+// runtimePass chooses what to do with one runtime version on this pass.
+// A version this process already failed is not built again. The snapshot can
+// still say queued or building until that report is applied.
+func runtimePass(rv api.RuntimeVersion, failed, snapshotExists, parentLocal bool) string {
+	if rv.Status == "retired" {
+		return "retire"
+	}
+	if failed {
+		return "cleanup"
+	}
+	if snapshotExists {
+		if rv.Status == "ready" {
+			return "skip"
+		}
+		return "ready"
+	}
+	if rv.Status == "ready" {
+		return "skip"
+	}
+	if runtimeDatasetAction(rv, parentLocal) == "wait" {
+		return "wait"
+	}
+	return "build"
+}
+
+// failRuntimeBuild records the failure, reports it, and removes the partial dataset.
+// The version stays failed even when the dataset is busy and the removal has to wait.
+func (a *Agent) failRuntimeBuild(ctx context.Context, rv api.RuntimeVersion, ds string) {
+	if a.runtimeBuildFailed == nil {
+		a.runtimeBuildFailed = map[string]string{}
+	}
+	a.runtimeBuildFailed[rv.ID] = ds
+	a.reportRuntime(ctx, rv, "failed")
+	a.destroyFailedRuntime(rv.ID, ds)
+}
+
+// destroyFailedRuntime removes a failed build's dataset. It reports true when nothing is left.
+func (a *Agent) destroyFailedRuntime(id, ds string) bool {
+	if ds == "" || !zfsExists(ds) {
+		return true
+	}
+	if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+		a.log.Error("removing a failed runtime build", "runtime_version", id, "error", err)
+		return false
+	}
+	return true
 }
 
 // runtimeDatasetAction is how a queued or building version gets its dataset.

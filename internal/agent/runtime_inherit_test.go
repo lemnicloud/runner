@@ -42,6 +42,23 @@ func TestRuntimeDatasetAction(t *testing.T) {
 	}
 }
 
+func TestRuntimePass(t *testing.T) {
+	building := api.RuntimeVersion{Status: "building"}
+	if got := runtimePass(building, true, false, false); got != "cleanup" {
+		t.Fatalf("a failed build was started again: %s", got)
+	}
+	if got := runtimePass(building, false, false, false); got != "build" {
+		t.Fatalf("a first attempt did not build: %s", got)
+	}
+	queued := api.RuntimeVersion{Status: "queued", HasParent: true}
+	if got := runtimePass(queued, false, false, false); got != "wait" {
+		t.Fatalf("a child waiting for its base: %s", got)
+	}
+	if got := runtimePass(api.RuntimeVersion{Status: "ready"}, false, true, false); got != "skip" {
+		t.Fatalf("a ready snapshot was reported again: %s", got)
+	}
+}
+
 func TestPlanServiceAccount(t *testing.T) {
 	const passwd = "root:*:0:0::0:0:Root:/root:/bin/sh\nsvc:*:1000:1000::0:0:Service:/home/svc:/usr/sbin/nologin\n"
 	const group = "wheel:*:0:root\nsvc:*:1000:\n"
