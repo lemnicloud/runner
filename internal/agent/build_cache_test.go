@@ -72,7 +72,7 @@ func TestPlanReleasesFamily(t *testing.T) {
 	other := api.Release{ID: "ro", ServiceID: "other", ServiceName: "web", BuildScript: "make"}
 
 	building := map[string]string{"rp": "parent"}
-	steps := planReleases(true, building, nil, []api.Release{parent, branch, other})
+	steps := planReleases(true, building, nil, nil, []api.Release{parent, branch, other})
 	if len(steps) != 2 || !steps[0].wait || steps[0].rel.ID != "rb" || steps[0].busyKey != "parent" || steps[1].rel.ID != "ro" || steps[1].wait {
 		t.Fatalf("branch waits, other family starts: %+v", steps)
 	}
@@ -81,14 +81,19 @@ func TestPlanReleasesFamily(t *testing.T) {
 	}
 
 	building = map[string]string{"rb": "branch"}
-	steps = planReleases(true, building, nil, []api.Release{parent, branch})
+	steps = planReleases(true, building, nil, nil, []api.Release{parent, branch})
 	if len(steps) != 1 || !steps[0].wait || steps[0].rel.ID != "rp" || steps[0].busyKey != "parent" {
 		t.Fatalf("parent waits for the branch: %+v", steps)
 	}
 
-	steps = planReleases(false, map[string]string{"rp": "parent"}, nil, []api.Release{branch, other})
+	steps = planReleases(false, map[string]string{"rp": "parent"}, nil, nil, []api.Release{branch, other})
 	if len(steps) != 2 || steps[0].wait || steps[0].busyKey != "branch" || steps[1].wait || steps[1].busyKey != "other" {
 		t.Fatalf("flag off keeps one build per service: %+v", steps)
+	}
+
+	steps = planReleases(true, map[string]string{"rb": "branch"}, map[string]string{"rb": "parent"}, nil, []api.Release{parent})
+	if len(steps) != 1 || !steps[0].wait || steps[0].rel.ID != "rp" || steps[0].busyKey != "parent" {
+		t.Fatalf("a branch build dropped from the snapshot still holds the cache: %+v", steps)
 	}
 }
 

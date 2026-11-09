@@ -83,7 +83,7 @@ func snapshotFromProto(s *runnerv1.Snapshot, runnerID string) (*api.WatchRespons
 			NamespaceID: r.GetNamespaceId(), ServiceID: r.GetServiceId(), TreeID: r.GetTreeId(), Application: r.GetApplication(),
 			GitStore: r.GetGitStoreServiceId(), GitGeneration: r.GetGitGeneration(), RepoURL: r.GetRepoUrl(),
 			GitUsername: r.GetGitUsername(), GitPassword: r.GetGitPassword(), GitSSHKey: r.GetGitSshKey(),
-			FetchRefs: append([]string(nil), r.GetFetchRefs()...),
+			FetchRefs: append([]string(nil), r.GetFetchRefs()...), BuildCacheGeneration: r.GetBuildCacheGeneration(),
 		})
 	}
 	for _, d := range s.GetDrops() {

@@ -74,13 +74,17 @@ func (a *Agent) reconcileReleases(ctx context.Context, snap *api.WatchResponse) 
 			delete(a.state.Builds, id)
 		}
 	}
-	for _, step := range planReleases(a.cfg.BuildCache, a.building, a.done, snap.Releases) {
+	for _, step := range planReleases(a.cfg.BuildCache, a.building, a.cacheOwners, a.done, snap.Releases) {
 		if step.wait {
 			a.noteCacheWait(snap, step.rel, step.busyKey)
 			continue
 		}
 		a.report(ctx, "/internal/releases/"+step.rel.ID+"/status", api.ReleaseStatus{Status: "checking_out"})
 		a.building[step.rel.ID] = step.rel.ServiceID
+		if a.cacheOwners == nil {
+			a.cacheOwners = map[string]string{}
+		}
+		a.cacheOwners[step.rel.ID] = step.rel.GitStoreService()
 		go a.runCheckout(ctx, snap, step.rel)
 	}
 }
@@ -95,7 +99,7 @@ type scheduledRelease struct {
 
 // planReleases decides which releases start. With the cache flag on, a family shares
 // one busy key so a branch waits for its parent and the other way around. Other families start.
-func planReleases(buildCache bool, building map[string]string, done map[string]bool, releases []api.Release) []scheduledRelease {
+func planReleases(buildCache bool, building, owners map[string]string, done map[string]bool, releases []api.Release) []scheduledRelease {
 	byID := map[string]api.Release{}
 	for _, rel := range releases {
 		byID[rel.ID] = rel
@@ -104,7 +108,11 @@ func planReleases(buildCache bool, building map[string]string, done map[string]b
 	for id, svc := range building {
 		key := svc
 		if buildCache {
-			if rel, ok := byID[id]; ok {
+			// owners keeps the store after the release leaves the snapshot, so a newer
+			// deploy of a sibling cannot start on the same cache.
+			if store := owners[id]; store != "" {
+				key = store
+			} else if rel, ok := byID[id]; ok {
 				key = rel.GitStoreService()
 			}
 		}
@@ -130,6 +138,12 @@ func planReleases(buildCache bool, building map[string]string, done map[string]b
 		busy[key] = true
 	}
 	return out
+}
+
+// endBuild forgets a checkout or build, including the cache it was holding.
+func (a *Agent) endBuild(id string) {
+	delete(a.building, id)
+	delete(a.cacheOwners, id)
 }
 
 // noteCacheWait writes one build-log line when a release with a build script waits for
@@ -179,7 +193,7 @@ func (a *Agent) runCheckout(ctx context.Context, snap *api.WatchResponse, rel ap
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.building, rel.ID)
+	a.endBuild(rel.ID)
 	delete(a.cacheWaited, rel.ID)
 	fail := func(err error) {
 		a.done[rel.ID] = true
@@ -427,8 +441,10 @@ func listedRefKind(listing, ref string) string {
 
 const gitGenerationProp = "angelcloud:git_generation"
 
-// reconcileGitResets empties a family's Git store when its generation changed, then downloads
-// one commit of each ref the family deploys. It does not touch release checkouts.
+// reconcileGitResets replaces a family's Git store when its generation changed, then downloads
+// one commit of each ref the family deploys. It does not touch release checkouts. A runner
+// that already has this generation reports it, so the backend can stop sending the URL here
+// without stopping it for a runner that has not fetched yet.
 func (a *Agent) reconcileGitResets(ctx context.Context, snap *api.WatchResponse) {
 	if snap == nil {
 		return
@@ -444,6 +460,14 @@ func (a *Agent) reconcileGitResets(ctx context.Context, snap *api.WatchResponse)
 		}
 		seen[id] = true
 		if zfsUserProp(a.gitDataset(repo.NamespaceID, id), gitGenerationProp) == strconv.FormatInt(repo.GitGeneration, 10) {
+			if told, ok := a.gitResetTold.Load(id); !ok || told.(int64) != repo.GitGeneration {
+				a.gitResetTold.Store(id, repo.GitGeneration)
+				a.gitResetNext.Delete(id)
+				a.report(ctx, "/internal/git-stores/"+id+"/status", api.GitStatus{Generation: repo.GitGeneration})
+			}
+			continue
+		}
+		if a.gitResetCooling(id, repo.GitGeneration) {
 			continue
 		}
 		if _, loaded := a.gitResets.LoadOrStore(id, true); loaded {
@@ -458,8 +482,41 @@ func (a *Agent) reconcileGitResets(ctx context.Context, snap *api.WatchResponse)
 	}
 }
 
-// resetGitStore destroys the Git dataset and fetches the family's refs into a new one.
-// The lock is the same one a checkout holds, so the two never write the store together.
+// gitResetHold is one failed attempt at a generation, and when it may be tried again.
+type gitResetHold struct {
+	generation int64
+	until      time.Time
+	tries      int
+}
+
+// gitResetCooling reports whether this generation failed recently and should wait.
+func (a *Agent) gitResetCooling(id string, generation int64) bool {
+	v, ok := a.gitResetNext.Load(id)
+	if !ok {
+		return false
+	}
+	hold := v.(gitResetHold)
+	return hold.generation == generation && time.Now().Before(hold.until)
+}
+
+// gitResetBackoff waits longer after each failed fetch of the same generation, up to 5 minutes.
+func (a *Agent) gitResetBackoff(id string, generation int64) {
+	tries := 1
+	if v, ok := a.gitResetNext.Load(id); ok {
+		if hold := v.(gitResetHold); hold.generation == generation {
+			tries = hold.tries + 1
+		}
+	}
+	delay := time.Duration(tries) * 30 * time.Second
+	if delay > 5*time.Minute {
+		delay = 5 * time.Minute
+	}
+	a.gitResetNext.Store(id, gitResetHold{generation: generation, until: time.Now().Add(delay), tries: tries})
+}
+
+// resetGitStore fetches the family's refs into a new dataset, then swaps it in.
+// A failed fetch leaves the current store in place. The lock is the same one a checkout
+// holds, so the two never write the store together.
 func (a *Agent) resetGitStore(ctx context.Context, repo api.Repo) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkoutTimeout)
 	defer cancel()
@@ -469,37 +526,63 @@ func (a *Agent) resetGitStore(ctx context.Context, repo api.Repo) {
 	defer lock.Unlock()
 	ds := a.gitDataset(repo.NamespaceID, id)
 	if zfsUserProp(ds, gitGenerationProp) == strconv.FormatInt(repo.GitGeneration, 10) {
+		a.gitResetTold.Store(id, repo.GitGeneration)
+		a.gitResetNext.Delete(id)
+		a.report(ctx, "/internal/git-stores/"+id+"/status", api.GitStatus{Generation: repo.GitGeneration})
 		return
 	}
-	if err := a.recreateGitDataset(repo.NamespaceID, id); err != nil {
-		a.log.Error("resetting a git store", "service", id, "error", err)
+	if err := a.replaceGitDataset(ctx, repo); err != nil {
+		a.gitResetBackoff(id, repo.GitGeneration)
+		a.log.Error("resetting a git store", "service", id, "error", redactURLs(err.Error()))
+		msg := checkoutMessage(err)
+		if len(msg) > 300 {
+			msg = msg[:300]
+		}
+		a.report(ctx, "/internal/git-stores/"+id+"/status", api.GitStatus{Generation: repo.GitGeneration, Error: msg})
 		return
 	}
-	if err := a.fetchFreshStore(ctx, repo); err != nil {
-		a.log.Error("fetching a reset git store", "service", id, "error", redactURLs(err.Error()))
-		return
-	}
-	if _, err := run("zfs", "set", gitGenerationProp+"="+strconv.FormatInt(repo.GitGeneration, 10), ds); err != nil {
-		a.log.Error("recording a git store generation", "service", id, "error", err)
-		return
-	}
+	a.gitResetTold.Store(id, repo.GitGeneration)
+	a.gitResetNext.Delete(id)
 	a.report(ctx, "/internal/git-stores/"+id+"/status", api.GitStatus{Generation: repo.GitGeneration})
 }
 
-// recreateGitDataset replaces the git dataset with an empty one. The service dataset stays.
-func (a *Agent) recreateGitDataset(namespaceID, serviceID string) error {
-	ds := a.gitDataset(namespaceID, serviceID)
-	if zfsExists(ds) {
-		if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+// replaceGitDataset fetches into a sibling dataset and renames it over the store only
+// after the fetch succeeds. The sibling is removed if the fetch fails.
+func (a *Agent) replaceGitDataset(ctx context.Context, repo api.Repo) error {
+	id := repo.GitStoreService()
+	ds := a.gitDataset(repo.NamespaceID, id)
+	fresh := ds + "next"
+	if zfsExists(fresh) {
+		if _, err := run("zfs", "destroy", "-r", fresh); err != nil {
 			return err
 		}
 	}
-	return a.ensureGitDataset(namespaceID, serviceID)
+	if err := a.ensureServiceDataset(repo.NamespaceID, id); err != nil {
+		return err
+	}
+	if _, err := run("zfs", "create", fresh); err != nil {
+		return err
+	}
+	if err := a.fetchFreshStore(ctx, repo, fresh); err != nil {
+		_, _ = run("zfs", "destroy", "-r", fresh)
+		return err
+	}
+	if zfsExists(ds) {
+		if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+			_, _ = run("zfs", "destroy", "-r", fresh)
+			return err
+		}
+	}
+	if _, err := run("zfs", "rename", fresh, ds); err != nil {
+		return err
+	}
+	_, err := run("zfs", "set", gitGenerationProp+"="+strconv.FormatInt(repo.GitGeneration, 10), ds)
+	return err
 }
 
 // fetchFreshStore downloads one commit of each of the family's refs into an empty store.
-func (a *Agent) fetchFreshStore(ctx context.Context, repo api.Repo) error {
-	gitDir, err := zfsMountpoint(a.gitDataset(repo.NamespaceID, repo.GitStoreService()))
+func (a *Agent) fetchFreshStore(ctx context.Context, repo api.Repo, dataset string) error {
+	gitDir, err := zfsMountpoint(dataset)
 	if err != nil {
 		return err
 	}
@@ -647,22 +730,34 @@ func (a *Agent) dropCloneSnapshot(origin string) {
 
 // dropLingeringCloneSnapshots removes @next snapshots nothing is cloned from.
 // Older runners left that snapshot on the new checkout after the previous one was destroyed.
+// Once a pass finds none, later passes skip the listing.
 func (a *Agent) dropLingeringCloneSnapshots() {
+	if a.cloneSnapsSwept {
+		return
+	}
 	root := a.cfg.ZFSPrefix + "/repos"
 	if !zfsExists(root) {
+		a.cloneSnapsSwept = true
 		return
 	}
 	out, err := run("zfs", "list", "-H", "-t", "snapshot", "-o", "name", "-r", root)
 	if err != nil {
-		if !strings.Contains(err.Error(), "no datasets available") {
-			a.log.Error("listing checkout snapshots", "error", err)
+		if strings.Contains(err.Error(), "no datasets available") {
+			a.cloneSnapsSwept = true
+			return
 		}
+		a.log.Error("listing checkout snapshots", "error", err)
 		return
 	}
+	found := false
 	for _, name := range strings.Split(strings.TrimSpace(out), "\n") {
 		if strings.HasSuffix(name, "@next") {
+			found = true
 			a.dropCloneSnapshot(name)
 		}
+	}
+	if !found {
+		a.cloneSnapsSwept = true
 	}
 }
 
@@ -1061,7 +1156,7 @@ func outOfSpace(err error, out string) bool {
 		return true
 	}
 	s := strings.ToLower(out)
-	return strings.Contains(s, "disc quota exceeded") || strings.Contains(s, "disk quota exceeded") || strings.Contains(s, "no space left on device")
+	return strings.Contains(s, "disc quota exceeded") || strings.Contains(s, "disk quota exceeded") || strings.Contains(s, "quota exceeded") || strings.Contains(s, "no space left on device")
 }
 
 // fetchReason explains git's fetch output in terms of the repository URL.

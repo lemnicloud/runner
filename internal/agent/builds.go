@@ -59,6 +59,10 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 	}
 	a.state.Builds[rel.ID] = index
 	a.building[rel.ID] = rel.ServiceID
+	if a.cacheOwners == nil {
+		a.cacheOwners = map[string]string{}
+	}
+	a.cacheOwners[rel.ID] = rel.GitStoreService()
 	a.report(ctx, "/internal/releases/"+rel.ID+"/status", refs.apply(api.ReleaseStatus{Status: "building", CommitSHA: sha}))
 	a.log.Info("building", "service", rel.ServiceID, "release", rel.ID, "commit", short(sha))
 
@@ -66,7 +70,7 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 	cachePath, cacheLine, cacheErr := a.prepareBuildCache(rel)
 	if cacheErr != nil {
 		delete(a.state.Builds, rel.ID)
-		delete(a.building, rel.ID)
+		a.endBuild(rel.ID)
 		fail("The build cache couldn't be prepared. If this keeps happening, contact your administrator.")
 		a.log.Error("preparing the build cache", "release", rel.ID, "error", cacheErr)
 		return
@@ -91,7 +95,7 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 			a.state.Garbage = append(a.state.Garbage, garbage)
 		}
 		delete(a.state.Builds, rel.ID)
-		delete(a.building, rel.ID)
+		a.endBuild(rel.ID)
 		delete(a.cacheWaited, rel.ID)
 		a.done[rel.ID] = true
 		a.mu.Unlock()
@@ -341,6 +345,78 @@ func prepareCacheDir(root string) error {
 		}
 	}
 	return nil
+}
+
+// reconcileBuildCaches replaces a family's cache when the snapshot's generation is ahead
+// of the dataset. It runs before checkouts, so a full repository quota can still be freed.
+// A cache a build is using is left until that build finishes.
+func (a *Agent) reconcileBuildCaches(snap *api.WatchResponse) {
+	if !a.cfg.BuildCache || snap == nil {
+		return
+	}
+	busy := busyBuildCaches(a.building, a.cacheOwners, snap)
+	seen := map[string]bool{}
+	for _, repo := range snap.Repos {
+		if repo.Application {
+			continue
+		}
+		id := repo.GitStoreService()
+		if seen[id] || busy[id] {
+			continue
+		}
+		seen[id] = true
+		ds := a.cacheDataset(repo.NamespaceID, id)
+		if !zfsExists(ds) {
+			continue
+		}
+		out, err := run("zfs", "get", "-Hp", "-o", "value", "angelcloud:generation", ds)
+		if err != nil {
+			a.log.Error("reading a build cache generation", "service", id, "error", err)
+			continue
+		}
+		if cacheGeneration(out) == repo.BuildCacheGeneration {
+			continue
+		}
+		if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+			a.log.Error("clearing a build cache", "service", id, "error", err)
+			continue
+		}
+		if _, err := a.ensureCacheDataset(repo.NamespaceID, id); err != nil {
+			a.log.Error("recreating a build cache", "service", id, "error", err)
+			continue
+		}
+		if _, err := run("zfs", "set", fmt.Sprintf("angelcloud:generation=%d", repo.BuildCacheGeneration), ds); err != nil {
+			a.log.Error("recording a build cache generation", "service", id, "error", err)
+		}
+	}
+}
+
+// busyBuildCaches is the Git stores whose cache a running build still has mounted.
+func busyBuildCaches(building, owners map[string]string, snap *api.WatchResponse) map[string]bool {
+	byID := map[string]api.Release{}
+	for _, rel := range snap.Releases {
+		byID[rel.ID] = rel
+	}
+	stores := map[string]string{}
+	for _, repo := range snap.Repos {
+		stores[repo.ServiceID] = repo.GitStoreService()
+	}
+	busy := map[string]bool{}
+	for id, svc := range building {
+		if store := owners[id]; store != "" {
+			busy[store] = true
+			continue
+		}
+		if rel, ok := byID[id]; ok {
+			busy[rel.GitStoreService()] = true
+			continue
+		}
+		busy[svc] = true
+		if store, ok := stores[svc]; ok {
+			busy[store] = true
+		}
+	}
+	return busy
 }
 
 // prepareBuildCache creates the family's cache when the flag is on. A missing generation

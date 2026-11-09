@@ -40,6 +40,9 @@ type Agent struct {
 	reportedVolumes map[string]api.VolumeStatus
 	// Checkouts and builds running in this process: release → service.
 	building map[string]string
+	// cacheOwners is the Git store a running checkout or build is using, by release id.
+	// It stays after the release leaves the snapshot, so a sibling does not share the cache.
+	cacheOwners map[string]string
 	// Releases already told they are waiting on a shared build cache.
 	cacheWaited map[string]bool
 	// Limits checkouts running at once.
@@ -49,6 +52,12 @@ type Agent struct {
 	gitStores sync.Map
 	// Git stores currently being emptied and fetched again, by service id.
 	gitResets sync.Map
+	// gitResetNext is the next time a failed reset of one generation may try, by service id.
+	gitResetNext sync.Map
+	// gitResetTold is the generation this process has reported as fetched, by service id.
+	gitResetTold sync.Map
+	// cloneSnapsSwept is set once a reconcile finds no leftover @next snapshots.
+	cloneSnapsSwept bool
 	// Volumes being filled with another volume's files, by id.
 	volumeCopies sync.Map
 	// What /metrics reports on, as of the last reconcile.
@@ -82,7 +91,7 @@ type Agent struct {
 }
 
 func New(cfg *Config, log *slog.Logger) *Agent {
-	return &Agent{cfg: cfg, log: log, reported: map[string]api.CellStatus{}, done: map[string]bool{}, reportedVolumes: map[string]api.VolumeStatus{}, building: map[string]string{}, cacheWaited: map[string]bool{}, checkoutSlots: make(chan struct{}, checkoutSlots)}
+	return &Agent{cfg: cfg, log: log, reported: map[string]api.CellStatus{}, done: map[string]bool{}, reportedVolumes: map[string]api.VolumeStatus{}, building: map[string]string{}, cacheOwners: map[string]string{}, cacheWaited: map[string]bool{}, checkoutSlots: make(chan struct{}, checkoutSlots)}
 }
 
 func (a *Agent) Run(ctx context.Context) error {
@@ -133,6 +142,7 @@ func (a *Agent) reconcile(ctx context.Context, snap *api.WatchResponse) {
 	a.reconcileRuntimes(ctx, snap)
 	a.reconcileQuotas(snap)
 	a.reconcileGitResets(ctx, snap) // before checkouts, which fetch the same store
+	a.reconcileBuildCaches(snap)    // before checkouts, so a full quota can still be freed
 	a.reconcileReleases(ctx, snap)
 	a.reconcileDrops(ctx, snap)
 	a.reconcileServiceDrops(snap)
