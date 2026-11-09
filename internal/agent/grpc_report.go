@@ -110,6 +110,15 @@ func statusReport(path string, body any) (*runnerv1.StatusReport, string, error)
 			return nil, "", err
 		}
 		return &runnerv1.StatusReport{Body: &runnerv1.StatusReport_Runtime{Runtime: rep}}, "runtime:" + id, nil
+	case hasPrefix(path, "/internal/git-stores/"):
+		id := pathID(path, "/internal/git-stores/")
+		status, ok := body.(api.GitStatus)
+		if !ok {
+			return nil, "", fmt.Errorf("git report has the wrong type")
+		}
+		return &runnerv1.StatusReport{Body: &runnerv1.StatusReport_Git{Git: &runnerv1.GitReport{
+			ServiceId: id, Generation: status.Generation,
+		}}}, "git:" + id, nil
 	case hasPrefix(path, "/internal/volumes/"):
 		id := pathID(path, "/internal/volumes/")
 		status, ok := body.(api.VolumeStatus)

@@ -47,6 +47,8 @@ type Agent struct {
 	// One lock per Git object store (a service id): a checkout updates its refs, HEAD and
 	// index, so a family's checkouts into a shared store take turns.
 	gitStores sync.Map
+	// Git stores currently being emptied and fetched again, by service id.
+	gitResets sync.Map
 	// Volumes being filled with another volume's files, by id.
 	volumeCopies sync.Map
 	// What /metrics reports on, as of the last reconcile.
@@ -130,6 +132,7 @@ func (a *Agent) reconcile(ctx context.Context, snap *api.WatchResponse) {
 	a.reconcileNamespaceKeys(snap) // before anything that touches a namespace's data
 	a.reconcileRuntimes(ctx, snap)
 	a.reconcileQuotas(snap)
+	a.reconcileGitResets(ctx, snap) // before checkouts, which fetch the same store
 	a.reconcileReleases(ctx, snap)
 	a.reconcileDrops(ctx, snap)
 	a.reconcileServiceDrops(snap)

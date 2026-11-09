@@ -425,6 +425,122 @@ func listedRefKind(listing, ref string) string {
 	return ""
 }
 
+const gitGenerationProp = "angelcloud:git_generation"
+
+// reconcileGitResets empties a family's Git store when its generation changed, then downloads
+// one commit of each ref the family deploys. It does not touch release checkouts.
+func (a *Agent) reconcileGitResets(ctx context.Context, snap *api.WatchResponse) {
+	if snap == nil {
+		return
+	}
+	seen := map[string]bool{}
+	for _, repo := range snap.Repos {
+		if repo.Application || repo.RepoURL == "" || repo.GitGeneration <= 0 {
+			continue
+		}
+		id := repo.GitStoreService()
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if zfsUserProp(a.gitDataset(repo.NamespaceID, id), gitGenerationProp) == strconv.FormatInt(repo.GitGeneration, 10) {
+			continue
+		}
+		if _, loaded := a.gitResets.LoadOrStore(id, true); loaded {
+			continue
+		}
+		job := repo
+		job.FetchRefs = append([]string(nil), repo.FetchRefs...)
+		go func() {
+			defer a.gitResets.Delete(id)
+			a.resetGitStore(ctx, job)
+		}()
+	}
+}
+
+// resetGitStore destroys the Git dataset and fetches the family's refs into a new one.
+// The lock is the same one a checkout holds, so the two never write the store together.
+func (a *Agent) resetGitStore(ctx context.Context, repo api.Repo) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkoutTimeout)
+	defer cancel()
+	id := repo.GitStoreService()
+	lock := a.gitStoreLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+	ds := a.gitDataset(repo.NamespaceID, id)
+	if zfsUserProp(ds, gitGenerationProp) == strconv.FormatInt(repo.GitGeneration, 10) {
+		return
+	}
+	if err := a.recreateGitDataset(repo.NamespaceID, id); err != nil {
+		a.log.Error("resetting a git store", "service", id, "error", err)
+		return
+	}
+	if err := a.fetchFreshStore(ctx, repo); err != nil {
+		a.log.Error("fetching a reset git store", "service", id, "error", redactURLs(err.Error()))
+		return
+	}
+	if _, err := run("zfs", "set", gitGenerationProp+"="+strconv.FormatInt(repo.GitGeneration, 10), ds); err != nil {
+		a.log.Error("recording a git store generation", "service", id, "error", err)
+		return
+	}
+	a.report(ctx, "/internal/git-stores/"+id+"/status", api.GitStatus{Generation: repo.GitGeneration})
+}
+
+// recreateGitDataset replaces the git dataset with an empty one. The service dataset stays.
+func (a *Agent) recreateGitDataset(namespaceID, serviceID string) error {
+	ds := a.gitDataset(namespaceID, serviceID)
+	if zfsExists(ds) {
+		if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+			return err
+		}
+	}
+	return a.ensureGitDataset(namespaceID, serviceID)
+}
+
+// fetchFreshStore downloads one commit of each of the family's refs into an empty store.
+func (a *Agent) fetchFreshStore(ctx context.Context, repo api.Repo) error {
+	gitDir, err := zfsMountpoint(a.gitDataset(repo.NamespaceID, repo.GitStoreService()))
+	if err != nil {
+		return err
+	}
+	rel := api.Release{NamespaceID: repo.NamespaceID, RepoURL: repo.RepoURL, GitUsername: repo.GitUsername, GitPassword: repo.GitPassword, GitSSHKey: repo.GitSSHKey}
+	auth, cleanup, err := a.gitAuth(rel)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	git := func(args ...string) (string, error) {
+		return runContextEnv(ctx, auth, "git", append([]string{"--git-dir", gitDir,
+			"-c", "safe.directory=*", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)...)
+	}
+	if _, err := git("init", "--quiet"); err != nil {
+		return err
+	}
+	listing, err := git("-c", "credential.helper=", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60",
+		"ls-remote", "--refs", repo.RepoURL)
+	if err != nil {
+		if ctx.Err() != nil {
+			return &fetchError{reason: "The repository took too long to fetch.", err: err}
+		}
+		return &fetchError{reason: fetchReason(listing), err: err}
+	}
+	for _, ref := range repo.FetchRefs {
+		spec := fetchSpec(listing, ref)
+		if spec == "" {
+			continue
+		}
+		out, err := git("-c", "credential.helper=", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60",
+			"fetch", "--no-tags", "--force", "--depth", "1", repo.RepoURL, spec)
+		if err != nil {
+			if ctx.Err() != nil {
+				return &fetchError{reason: "The repository took too long to fetch.", err: err}
+			}
+			return &fetchError{reason: fetchReason(out), err: err}
+		}
+	}
+	return nil
+}
+
 // ensureGitDataset makes the service's git object store.
 func (a *Agent) ensureGitDataset(namespaceID, serviceID string) error {
 	ds := a.gitDataset(namespaceID, serviceID)

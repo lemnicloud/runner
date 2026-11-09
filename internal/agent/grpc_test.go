@@ -103,6 +103,10 @@ func TestStatusReport(t *testing.T) {
 	if err == nil {
 		t.Fatal("unknown cell report was accepted")
 	}
+	rep, key, err = statusReport("/internal/git-stores/svc1/status", api.GitStatus{Generation: 3})
+	if err != nil || key != "git:svc1" || rep.GetGit().GetGeneration() != 3 {
+		t.Fatal(err, key, rep)
+	}
 	rep, _, err = statusReport("/internal/runtime-versions/rt1/status", map[string]any{"destroyed": true})
 	if err != nil || !rep.GetRuntime().GetDestroyed() || rep.GetRuntime().GetStatus() != runnerv1.RuntimeState_RUNTIME_STATE_UNSPECIFIED {
 		t.Fatal(err, rep)
