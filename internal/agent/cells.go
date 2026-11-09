@@ -245,6 +245,10 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 	if err := os.Chmod(privateDir(id), 0o711); err != nil {
 		return err
 	}
+	user, home, err := serviceAccount(root)
+	if err != nil {
+		return err
+	}
 
 	// The process's environment, as an env file. The account variables always win. Only the
 	// command daemon(8) runs as svc loads it: start.sh is root, and root must never run a
@@ -265,7 +269,7 @@ func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtime
 			networkUp,
 			ldconfigScript,
 			"unset TERM",
-			"exec /usr/sbin/daemon -f -r -R 2 -S -m 3 -l local0 -s info -T angel-workload -u svc -t cell-" + id +
+			"exec /usr/sbin/daemon -f -r -R 2 -S -m 3 -l local0 -s info -T angel-workload -u " + user + " -t cell-" + id +
 				" -P /var/run/svc.pid -p /var/run/svc.child.pid" +
 				" /bin/sh -c " + shellQuote(command),
 		}), "\n") + "\n",
@@ -280,7 +284,7 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 			return err
 		}
 	}
-	if err := writeNewFile(filepath.Join(privateDir(id), "env"), envScript(accountEnv(cell.Env)), 0o400, svcUID); err != nil {
+	if err := writeNewFile(filepath.Join(privateDir(id), "env"), envScript(accountEnv(cell.Env, user, home)), 0o400, svcUID); err != nil {
 		return err
 	}
 

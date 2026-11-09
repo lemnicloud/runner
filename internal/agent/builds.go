@@ -190,14 +190,18 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 		return err
 	}
 
-	envFile, err := inputPipe(envScript(accountEnv(rel.BuildEnv)))
+	user, home, err := serviceAccount(root)
+	if err != nil {
+		return err
+	}
+	envFile, err := inputPipe(envScript(accountEnv(rel.BuildEnv, user, home)))
 	if err != nil {
 		return err
 	}
 	defer envFile.Close()
 	ctx, cancel := context.WithTimeout(ctx, buildTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "jexec", "-U", "svc", name, "/bin/sh", "-c",
+	cmd := exec.CommandContext(ctx, "jexec", "-U", user, name, "/bin/sh", "-c",
 		jailEnvPrelude+`cd "$1" && exec /bin/sh -e /var/angel-build/build.sh`, "build", "/srv/"+strings.TrimPrefix(rel.RootDir, "/"))
 	cmd.Env = jailExecEnv
 	cmd.ExtraFiles = []*os.File{envFile}

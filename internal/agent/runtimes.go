@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,23 +44,7 @@ func (a *Agent) templateDataset(rv api.RuntimeVersion) (dataset, snapshot string
 // reconcileRuntimes builds queued runtime versions for this runner's pool.
 func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) {
 	for _, rv := range snap.Runtimes {
-		// Retired: nothing needs this template. Destroy it, and retry next pass if a
-		// cell or build clone still holds the snapshot.
 		if rv.Status == "retired" {
-			ds, _ := a.templateDataset(rv)
-			if zfsExists(ds) {
-				if _, err := run("zfs", "destroy", "-r", ds); err != nil {
-					a.log.Error("destroying runtime version", "runtime", rv.Runtime, "version", rv.Version, "error", err)
-					continue
-				}
-				a.log.Info("runtime version destroyed", "runtime", rv.Runtime, "version", rv.Version)
-			}
-			// Another runner in the pool may still have a copy. The one that built it
-			// reports once its dataset is gone, and the record is removed then.
-			if rv.BuiltBy != "" && rv.BuiltBy != snap.Runner.ID {
-				continue
-			}
-			a.reportRuntimeDestroyed(ctx, rv)
 			continue
 		}
 		_, snapshot := a.templateDataset(rv)
@@ -72,19 +57,105 @@ func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) 
 		if rv.Status == "ready" {
 			continue // built by another runner in the pool; copying it over comes with multi-host
 		}
+		// A child waits until the parent snapshot is on this machine. Reporting a
+		// failure would drop it from the queue before the base is ready.
+		if runtimeDatasetAction(rv, a.parentSnapshotLocal(rv)) == "wait" {
+			continue
+		}
 		a.log.Info("building runtime version", "runtime", rv.Runtime, "version", rv.Version)
-		a.reportRuntime(ctx, rv, "building")
-		if err := a.buildTemplate(snap.Runner.ID, rv); err != nil {
+		if err := a.buildTemplate(ctx, snap.Runner.ID, rv); err != nil {
 			a.log.Error("runtime build failed", "runtime", rv.Runtime, "version", rv.Version, "runtime_version", rv.ID, "error", err)
+			ds, _ := a.templateDataset(rv)
+			if zfsExists(ds) {
+				if _, derr := run("zfs", "destroy", "-r", ds); derr != nil {
+					a.log.Error("removing a failed runtime build", "runtime", rv.Runtime, "version", rv.Version, "error", derr)
+					continue
+				}
+			}
 			a.reportRuntime(ctx, rv, "failed")
 			continue
 		}
 		a.reportRuntime(ctx, rv, "ready")
 		a.log.Info("runtime version ready", "runtime", rv.Runtime, "version", rv.Version)
 	}
+	a.destroyRetiredRuntimes(ctx, snap)
 }
 
-func (a *Agent) buildTemplate(runnerID string, rv api.RuntimeVersion) (buildErr error) {
+// runtimeDatasetAction is how a queued or building version gets its dataset.
+// A child waits until the parent snapshot is on this machine.
+func runtimeDatasetAction(rv api.RuntimeVersion, parentLocal bool) string {
+	if rv.HasParent && (rv.ParentSnapshot == "" || !parentLocal) {
+		return "wait"
+	}
+	if rv.HasParent {
+		return "clone"
+	}
+	return "create"
+}
+
+// parentSnapshotLocal reports whether this runner can clone the child's parent.
+func (a *Agent) parentSnapshotLocal(rv api.RuntimeVersion) bool {
+	if rv.ParentSnapshot == "" {
+		return false
+	}
+	return zfsExists(a.zfsName(rv.ParentSnapshot))
+}
+
+func (a *Agent) zfsName(ref string) string {
+	if a.cfg != nil && a.cfg.ZFSPrefix != "" && !strings.HasPrefix(ref, a.cfg.ZFSPrefix+"/") {
+		return a.cfg.ZFSPrefix + "/" + ref
+	}
+	return ref
+}
+
+// destroyRetiredRuntimes removes retired templates, children before the bases they clone.
+// A parent that still has a clone in this snapshot is left alone, so the destroy is not logged
+// as a failure on every pass.
+func (a *Agent) destroyRetiredRuntimes(ctx context.Context, snap *api.WatchResponse) {
+	blocked := map[string]int{}
+	retired := map[string]api.RuntimeVersion{}
+	for _, rv := range snap.Runtimes {
+		if rv.ParentVersion != "" {
+			blocked[rv.ParentVersion]++
+		}
+		if rv.Status == "retired" {
+			retired[rv.ID] = rv
+		}
+	}
+	for len(retired) > 0 {
+		var ready []api.RuntimeVersion
+		for _, rv := range retired {
+			if blocked[rv.ID] == 0 {
+				ready = append(ready, rv)
+			}
+		}
+		if len(ready) == 0 {
+			return
+		}
+		for _, rv := range ready {
+			delete(retired, rv.ID)
+			ds, _ := a.templateDataset(rv)
+			if zfsExists(ds) {
+				if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+					a.log.Error("destroying runtime version", "runtime", rv.Runtime, "version", rv.Version, "error", err)
+					continue
+				}
+				a.log.Info("runtime version destroyed", "runtime", rv.Runtime, "version", rv.Version)
+			}
+			if rv.ParentVersion != "" && blocked[rv.ParentVersion] > 0 {
+				blocked[rv.ParentVersion]--
+			}
+			// Another runner in the pool may still have a copy. The one that built it
+			// reports once its dataset is gone, and the record is removed then.
+			if rv.BuiltBy != "" && rv.BuiltBy != snap.Runner.ID {
+				continue
+			}
+			a.reportRuntimeDestroyed(ctx, rv)
+		}
+	}
+}
+
+func (a *Agent) buildTemplate(ctx context.Context, runnerID string, rv api.RuntimeVersion) (buildErr error) {
 	// Account 0 is the operator tenant. Never include file contents or shell
 	// script text in progress messages; child stdout/stderr remains streamed.
 	meta := buildLogMeta{AllowZero: true, RuntimeID: rv.Runtime, RuntimeVersionID: rv.ID, RunnerID: runnerID}
@@ -118,7 +189,7 @@ func (a *Agent) buildTemplate(runnerID string, rv api.RuntimeVersion) (buildErr 
 				return fmt.Errorf("decode %s: %w", field.name, err)
 			}
 		}
-		if len(base) == 0 {
+		if len(base) == 0 && !rv.HasParent {
 			return fmt.Errorf("base_packages must not be empty")
 		}
 		emit(fmt.Sprintf("Definition: %d base packages, %d ports packages, %d files, %d setup commands, %d smoke tests", len(base), len(pkgs), len(files), len(setup), len(smoke)))
@@ -135,7 +206,13 @@ func (a *Agent) buildTemplate(runnerID string, rv api.RuntimeVersion) (buildErr 
 				return err
 			}
 		}
-		if err := step("zfs", "create", "-p", ds); err != nil {
+		if rv.HasParent {
+			origin := a.zfsName(rv.ParentSnapshot)
+			emit("Cloning parent snapshot " + origin)
+			if err := step("zfs", "clone", origin, ds); err != nil {
+				return err
+			}
+		} else if err := step("zfs", "create", "-p", ds); err != nil {
 			return err
 		}
 		mountpoint, err := a.runCapture(meta, "zfs", "get", "-H", "-o", "value", "mountpoint", ds)
@@ -151,19 +228,47 @@ func (a *Agent) buildTemplate(runnerID string, rv api.RuntimeVersion) (buildErr 
 	}); err != nil {
 		return err
 	}
+	// The clone or the empty dataset exists. Record which parent it came from
+	// before the rest of the build, including when a later step fails.
+	a.reportRuntime(ctx, rv, "building")
 	var pkg []string
 	if err := progress.stage("Detect host ABI and OS version", func() error {
-		abi, err := a.runCapture(meta, "pkg", "config", "abi")
-		if err != nil {
-			return err
-		}
-		osv, err := a.runCapture(meta, "uname", "-U")
-		if err != nil {
-			return err
-		}
-		abi, osv = strings.TrimSpace(abi), strings.TrimSpace(osv)
-		if abi == "" || osv == "" {
-			return fmt.Errorf("empty host ABI or OS version")
+		var abi, osv string
+		if rv.FreeBSDRelease != "" {
+			arch, err := a.runCapture(meta, "uname", "-p")
+			if err != nil {
+				return err
+			}
+			target, err := freebsdTarget(rv.FreeBSDRelease, strings.TrimSpace(arch))
+			if err != nil {
+				return err
+			}
+			kernelRaw, err := a.runCapture(meta, "uname", "-K")
+			if err != nil {
+				return err
+			}
+			kernel, err := strconv.Atoi(strings.TrimSpace(kernelRaw))
+			if err != nil {
+				return fmt.Errorf("kernel version %q: %w", strings.TrimSpace(kernelRaw), err)
+			}
+			if target.OSVersion > kernel {
+				return fmt.Errorf("FreeBSD %s needs kernel %d, this host is %d", rv.FreeBSDRelease, target.OSVersion, kernel)
+			}
+			abi, osv = target.ABI, strconv.Itoa(target.OSVersion)
+		} else {
+			var err error
+			abi, err = a.runCapture(meta, "pkg", "config", "abi")
+			if err != nil {
+				return err
+			}
+			osv, err = a.runCapture(meta, "uname", "-U")
+			if err != nil {
+				return err
+			}
+			abi, osv = strings.TrimSpace(abi), strings.TrimSpace(osv)
+			if abi == "" || osv == "" {
+				return fmt.Errorf("empty host ABI or OS version")
+			}
 		}
 		emit(fmt.Sprintf("Package target: ABI=%s OSVERSION=%s", abi, osv))
 		pkg = []string{"--rootdir", root, "-o", "ABI=" + abi, "-o", "OSVERSION=" + osv}
@@ -180,6 +285,10 @@ func (a *Agent) buildTemplate(runnerID string, rv api.RuntimeVersion) (buildErr 
 		return err
 	}
 	if err := progress.stage("Install FreeBSD base packages", func() error {
+		if len(base) == 0 {
+			emit("Skipped: the parent already provides the FreeBSD base")
+			return nil
+		}
 		emit(fmt.Sprintf("FreeBSD-base: %d requested packages: %s", len(base), strings.Join(base, ", ")))
 		return step("pkg", append(pkg, append([]string{"install", "-y", "--repository", "FreeBSD-base"}, base...)...)...)
 	}); err != nil {
@@ -195,9 +304,17 @@ func (a *Agent) buildTemplate(runnerID string, rv api.RuntimeVersion) (buildErr 
 	}); err != nil {
 		return err
 	}
-	if err := progress.stage("Create svc account and template directories", func() error {
-		if err := step("pw", "-R", root, "useradd", "svc", "-u", "1000", "-d", "/home/svc", "-s", "/usr/sbin/nologin", "-c", "angelcloud service"); err != nil {
+	if err := progress.stage("Create service account and template directories", func() error {
+		want := rv.ServiceUser
+		if want == "" {
+			want = "svc"
+		}
+		if err := a.ensureServiceAccount(meta, root, want); err != nil {
 			return err
+		}
+		if rv.HasParent {
+			emit("Skipped shared directories: cloned from the parent")
+			return nil
 		}
 		for _, dir := range []string{"srv", "var/run", "tmp"} {
 			emit(fmt.Sprintf("Creating /%s mode=0755", dir))
@@ -308,13 +425,167 @@ func (a *Agent) reportRuntime(ctx context.Context, rv api.RuntimeVersion, status
 		ds, _ := a.templateDataset(rv)
 		root, _ := zfsMountpoint(ds)
 		fv, _ := run("chroot", root, "/bin/freebsd-version", "-u")
-		osv, _ := run("uname", "-U")
 		size, _ := run("zfs", "get", "-Hp", "-o", "value", "used", ds)
+		referenced, _ := run("zfs", "get", "-Hp", "-o", "value", "referenced", ds)
 		pkgs, _ := run("pkg", "--rootdir", root, "query", "%n-%v")
 		body["freebsd_version"] = strings.TrimSpace(fv)
-		body["osversion"] = atoi(osv)
+		if rv.FreeBSDRelease != "" {
+			if n, err := freebsdOSVersion(rv.FreeBSDRelease); err == nil {
+				body["osversion"] = n
+			}
+		} else {
+			osv, _ := run("uname", "-U")
+			body["osversion"] = atoi(osv)
+		}
 		body["size_bytes"] = atoi(size)
+		body["total_bytes"] = atoi(referenced)
 		body["packages"] = strings.Fields(pkgs)
 	}
+	if rv.ParentVersion != "" {
+		body["parent_version"] = rv.ParentVersion
+	}
 	a.report(ctx, "/internal/runtime-versions/"+rv.ID+"/status", body)
+}
+
+type freebsdPackageTarget struct {
+	ABI       string
+	OSVersion int
+}
+
+func freebsdOSVersion(release string) (int, error) {
+	major, minor, ok := splitFreeBSDRelease(release)
+	if !ok {
+		return 0, fmt.Errorf("freebsd release %q is not <major>.<minor>", release)
+	}
+	return major*100000 + minor*1000, nil
+}
+
+func freebsdTarget(release, arch string) (freebsdPackageTarget, error) {
+	osversion, err := freebsdOSVersion(release)
+	if err != nil {
+		return freebsdPackageTarget{}, err
+	}
+	if arch == "" {
+		return freebsdPackageTarget{}, fmt.Errorf("empty architecture")
+	}
+	major, _, _ := splitFreeBSDRelease(release)
+	return freebsdPackageTarget{ABI: fmt.Sprintf("FreeBSD:%d:%s", major, arch), OSVersion: osversion}, nil
+}
+
+func splitFreeBSDRelease(release string) (major, minor int, ok bool) {
+	left, right, found := strings.Cut(release, ".")
+	if !found || left == "" || right == "" || strings.Contains(right, ".") {
+		return 0, 0, false
+	}
+	var err1, err2 error
+	major, err1 = strconv.Atoi(left)
+	minor, err2 = strconv.Atoi(right)
+	if err1 != nil || err2 != nil || major < 0 || minor < 0 {
+		return 0, 0, false
+	}
+	return major, minor, true
+}
+
+type serviceAccountPlan struct {
+	create   bool
+	oldName  string
+	oldGroup string
+}
+
+// planServiceAccount decides how to make UID 1000 use want. passwd is master.passwd
+// or passwd text. group is /etc/group text. Home stays /home/svc.
+func planServiceAccount(passwd, group, want string) (serviceAccountPlan, error) {
+	if want == "" {
+		want = "svc"
+	}
+	var current []string
+	for _, fields := range colonRows(passwd) {
+		if len(fields) < 4 {
+			continue
+		}
+		if fields[0] == want && fields[2] != "1000" {
+			return serviceAccountPlan{}, fmt.Errorf("login %s belongs to UID %s", want, fields[2])
+		}
+		if fields[2] == "1000" {
+			current = fields
+		}
+	}
+	if current == nil {
+		return serviceAccountPlan{create: true}, nil
+	}
+	plan := serviceAccountPlan{}
+	if current[0] != want {
+		plan.oldName = current[0]
+	}
+	if current[3] == "1000" {
+		for _, fields := range colonRows(group) {
+			if len(fields) < 3 {
+				continue
+			}
+			if fields[0] == want && fields[2] != "1000" {
+				return serviceAccountPlan{}, fmt.Errorf("group %s belongs to GID %s", want, fields[2])
+			}
+			if fields[2] == "1000" && fields[0] == current[0] && fields[0] != want {
+				plan.oldGroup = fields[0]
+			}
+		}
+	}
+	return plan, nil
+}
+
+func colonRows(text string) [][]string {
+	var rows [][]string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		rows = append(rows, strings.Split(line, ":"))
+	}
+	return rows
+}
+
+func readAccountFile(root string, names ...string) (string, error) {
+	for _, name := range names {
+		b, err := os.ReadFile(filepath.Join(root, "etc", name))
+		if err == nil {
+			return string(b), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	return "", nil
+}
+
+func (a *Agent) ensureServiceAccount(meta buildLogMeta, root, want string) error {
+	passwd, err := readAccountFile(root, "master.passwd", "passwd")
+	if err != nil {
+		return err
+	}
+	group, err := readAccountFile(root, "group")
+	if err != nil {
+		return err
+	}
+	plan, err := planServiceAccount(passwd, group, want)
+	if err != nil {
+		return err
+	}
+	if plan.create {
+		if err := a.runStream(meta, "pw", "-R", root, "useradd", want, "-u", "1000", "-d", "/home/svc", "-s", "/usr/sbin/nologin", "-c", "angelcloud service"); err != nil {
+			return err
+		}
+		return a.runStream(meta, "install", "-d", "-o", "1000", "-g", "1000", filepath.Join(root, "home/svc"))
+	}
+	if plan.oldName != "" {
+		if err := a.runStream(meta, "pw", "-R", root, "usermod", plan.oldName, "-l", want); err != nil {
+			return err
+		}
+	}
+	if plan.oldGroup != "" {
+		if err := a.runStream(meta, "pw", "-R", root, "groupmod", plan.oldGroup, "-l", want); err != nil {
+			return err
+		}
+	}
+	return nil
 }

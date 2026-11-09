@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -38,7 +39,7 @@ func TestRuntimeBuildInvalidDefinitionLogsFailureWithoutHostCommands(t *testing.
 	l := testLogCapture()
 	l.configure("http://logs")
 	a := &Agent{cfg: &Config{ZFSPrefix: "zroot/test"}, logs: l}
-	err := a.buildTemplate("runner", api.RuntimeVersion{ID: "rv", Runtime: "rt", Version: 2, Snapshot: "templates/rt/v2@ready", BasePackages: json.RawMessage(`{}`)})
+	err := a.buildTemplate(context.Background(), "runner", api.RuntimeVersion{ID: "rv", Runtime: "rt", Version: 2, Snapshot: "templates/rt/v2@ready", BasePackages: json.RawMessage(`{}`)})
 	if err == nil || !strings.Contains(err.Error(), "base_packages") {
 		t.Fatal(err)
 	}

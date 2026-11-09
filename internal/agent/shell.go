@@ -25,8 +25,8 @@ func shellProgram(path string) string {
 
 // shellEnvScript is what a console shell applies inside the jail: the cell's env file, or the
 // account's variables when it can't be read. Its contents are only ever run as svc in the jail.
-func shellEnvScript(path string) string {
-	script := envScript(accountEnv(nil))
+func shellEnvScript(path, user, home string) string {
+	script := envScript(accountEnv(nil, user, home))
 	if f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0); err == nil {
 		defer f.Close()
 		if fi, err := f.Stat(); err == nil && fi.Mode().IsRegular() {

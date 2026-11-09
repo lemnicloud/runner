@@ -158,6 +158,12 @@ func runtimeReport(id string, body any) (*runnerv1.RuntimeReport, error) {
 	if n, ok := asNumber(fields["size_bytes"]); ok {
 		rep.SizeBytes = int64(n)
 	}
+	if n, ok := asNumber(fields["total_bytes"]); ok {
+		rep.TotalBytes = int64(n)
+	}
+	if parent, _ := fields["parent_version"].(string); parent != "" {
+		rep.ParentVersion = parent
+	}
 	switch pkgs := fields["packages"].(type) {
 	case []string:
 		rep.Packages = append([]string(nil), pkgs...)

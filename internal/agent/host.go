@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -70,16 +71,62 @@ const jailEnvPrelude = `eval "$(/bin/cat <&3)"; exec 3<&-; `
 
 var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// accountEnv is a service's environment, with the svc account's variables winning.
-func accountEnv(env map[string]string) map[string]string {
+// accountEnv is a service's environment, with the service account's variables winning.
+// user is the login of UID 1000. home is that account's directory, /home/svc unless the
+// template says otherwise.
+func accountEnv(env map[string]string, user, home string) map[string]string {
+	if user == "" {
+		user = "svc"
+	}
+	if home == "" {
+		home = "/home/svc"
+	}
 	merged := map[string]string{}
 	for k, v := range env {
 		merged[k] = v
 	}
-	for k, v := range map[string]string{"HOME": "/home/svc", "USER": "svc", "LOGNAME": "svc", "SHELL": "/bin/sh", "PATH": "/usr/local/bin:/usr/bin:/bin"} {
+	for k, v := range map[string]string{"HOME": home, "USER": user, "LOGNAME": user, "SHELL": "/bin/sh", "PATH": "/usr/local/bin:/usr/bin:/bin"} {
 		merged[k] = v
 	}
 	return merged
+}
+
+// serviceAccount reads the login and home of UID 1000 from a jail or template root.
+func serviceAccount(root string) (name, home string, err error) {
+	body, err := os.ReadFile(filepath.Join(root, "etc/passwd"))
+	if err != nil {
+		return "", "", fmt.Errorf("read passwd: %w", err)
+	}
+	for _, line := range strings.Split(string(body), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, ":")
+		if len(fields) < 7 || fields[2] != "1000" {
+			continue
+		}
+		if !loginName(fields[0]) || !strings.HasPrefix(fields[5], "/") {
+			return "", "", fmt.Errorf("UID 1000 has login %q and home %q", fields[0], fields[5])
+		}
+		return fields[0], fields[5], nil
+	}
+	return "", "", fmt.Errorf("template has no UID 1000")
+}
+
+func loginName(name string) bool {
+	if name == "" || name == "root" || len(name) > 32 {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r == '_':
+		case i > 0 && (r >= '0' && r <= '9' || r == '-'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // envScript is env as /bin/sh exports. A name that isn't a variable name is left out.

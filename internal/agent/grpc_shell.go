@@ -72,14 +72,20 @@ func (a *Agent) bridgeGRPCShell(open *runnerv1.OpenShell, stream runnerv1.Runner
 		_ = stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_StartError{StartError: &runnerv1.ShellStartError{Message: "The shell didn't start."}}})
 		return
 	}
-	envFile, err := inputPipe(shellEnvScript(privateDir(open.GetCellId()) + "/env"))
+	user, home := "svc", "/home/svc"
+	if root, err := zfsMountpoint(a.jailDataset(open.GetCellId(), gen)); err == nil {
+		if name, dir, err := serviceAccount(root); err == nil {
+			user, home = name, dir
+		}
+	}
+	envFile, err := inputPipe(shellEnvScript(privateDir(open.GetCellId())+"/env", user, home))
 	if err != nil {
 		a.log.Warn("opening a shell failed", "cell", open.GetCellId(), "error", err)
 		_ = stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_StartError{StartError: &runnerv1.ShellStartError{Message: "The shell didn't start."}}})
 		return
 	}
 	defer envFile.Close()
-	cmd := exec.Command("jexec", "-U", "svc", jailName(open.GetCellId(), gen), "/bin/sh", "-c", jailEnvPrelude+"cd "+shellQuote(dir)+" && exec "+shellQuote(program))
+	cmd := exec.Command("jexec", "-U", user, jailName(open.GetCellId(), gen), "/bin/sh", "-c", jailEnvPrelude+"cd "+shellQuote(dir)+" && exec "+shellQuote(program))
 	cmd.Env = jailExecEnv
 	cmd.ExtraFiles = []*os.File{envFile}
 	ptmx, err := pty.Start(cmd)

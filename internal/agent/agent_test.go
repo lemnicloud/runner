@@ -89,14 +89,14 @@ func TestShellEnvScript(t *testing.T) {
 	if err := os.WriteFile(path, []byte(envScript(map[string]string{"PEM": "a\nb"})), 0o400); err != nil {
 		t.Fatal(err)
 	}
-	if got := shellEnvScript(path); !strings.Contains(got, "export PEM='a\nb'\n") || !strings.HasSuffix(got, "export TERM=xterm-256color\n") {
+	if got := shellEnvScript(path, "svc", "/home/svc"); !strings.Contains(got, "export PEM='a\nb'\n") || !strings.HasSuffix(got, "export TERM=xterm-256color\n") {
 		t.Errorf("script = %q", got)
 	}
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(path, link); err != nil {
 		t.Fatal(err)
 	}
-	if got := shellEnvScript(link); strings.Contains(got, "PEM") {
+	if got := shellEnvScript(link, "svc", "/home/svc"); strings.Contains(got, "PEM") {
 		t.Errorf("followed a symlink: %q", got)
 	}
 }
@@ -245,8 +245,8 @@ func TestBuildHelpers(t *testing.T) {
 	if got != "hello world!\ntail" {
 		t.Errorf("log = %q", got)
 	}
-	env := envScript(accountEnv(map[string]string{"HOME": "/tmp", "NODE_ENV": "production"}))
-	if !strings.Contains(env, "HOME='/home/svc'") || !strings.Contains(env, "NODE_ENV='production'") || strings.Contains(env, "/tmp") {
+	env := envScript(accountEnv(map[string]string{"HOME": "/tmp", "NODE_ENV": "production"}, "postgres", "/home/svc"))
+	if !strings.Contains(env, "HOME='/home/svc'") || !strings.Contains(env, "USER='postgres'") || !strings.Contains(env, "NODE_ENV='production'") || strings.Contains(env, "/tmp") {
 		t.Errorf("build env = %s", env)
 	}
 	if msg := buildMessage(errBuildTimeout); !strings.Contains(msg, "30 minutes") {

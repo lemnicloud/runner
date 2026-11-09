@@ -104,6 +104,8 @@ func runtimeFromProto(rt *runnerv1.RuntimeVersion) (api.RuntimeVersion, error) {
 	return api.RuntimeVersion{
 		ID: rt.GetId(), Runtime: rt.GetRuntime(), Version: int(rt.GetVersion()), Status: status,
 		DefinitionHash: rt.GetDefinitionHash(), Snapshot: rt.GetSnapshot(), BuiltBy: rt.GetBuiltBy(),
+		FreeBSDRelease: rt.GetFreebsdRelease(), HasParent: rt.GetHasParent(), ParentVersion: rt.GetParentVersion(),
+		ParentSnapshot: rt.GetParentSnapshot(), ServiceUser: rt.GetServiceUser(),
 		BasePackages:  append(json.RawMessage(nil), rt.GetBasePackagesJson()...),
 		Packages:      append(json.RawMessage(nil), rt.GetPackagesJson()...),
 		Files:         append(json.RawMessage(nil), rt.GetFilesJson()...),
