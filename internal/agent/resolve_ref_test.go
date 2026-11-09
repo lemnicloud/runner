@@ -58,14 +58,14 @@ func TestResolvePinnedCommit(t *testing.T) {
 		"a pinned commit only fetchable by hash":   {api.Release{RepoURL: src, Ref: orphan, Commit: orphan}, orphan},
 		"an unpinned ref named like a commit wins": {api.Release{RepoURL: src, Ref: first}, tip},
 	} {
-		got, err := resolveRef(git, c.rel)
+		got, err := resolveRef(git, c.rel, false)
 		if err != nil || got != c.want {
 			t.Errorf("%s: got %q, %v, want %q", name, got, err, c.want)
 		}
 	}
 
 	missing := strings.Repeat("ab", 20)
-	_, err := resolveRef(git, api.Release{RepoURL: src, Ref: missing, Commit: missing})
+	_, err := resolveRef(git, api.Release{RepoURL: src, Ref: missing, Commit: missing}, false)
 	var ce *commitError
 	if !errors.As(err, &ce) {
 		t.Fatalf("an unknown pinned commit: %v", err)

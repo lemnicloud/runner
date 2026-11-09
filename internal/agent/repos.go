@@ -315,23 +315,48 @@ func (a *Agent) checkout(ctx context.Context, rel api.Release) (string, refCheck
 
 	// No remote is configured: the URL is passed to each fetch, and credentials come from
 	// the environment gitAuth sets up for this checkout only.
-	if _, err := os.Stat(filepath.Join(gitDir, "HEAD")); err != nil {
+	_, headErr := os.Stat(filepath.Join(gitDir, "HEAD"))
+	if headErr != nil {
 		if _, err := git("init", "--quiet"); err != nil {
 			return "", refs, err
 		}
 	}
-	if out, err := git("-c", "credential.helper=", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60",
-		"fetch", "--prune", "--tags", "--force", rel.RepoURL, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
-		reason := fetchReason(out)
+	// A new store, and one created this way, takes one commit of this release's ref.
+	// A store that already has history keeps it. Either way only that ref is downloaded.
+	oneCommit := headErr != nil
+	if !oneCommit {
+		if out, _ := git("rev-parse", "--is-shallow-repository"); strings.TrimSpace(out) == "true" {
+			oneCommit = true
+		}
+	}
+	listing, err := git("-c", "credential.helper=", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60",
+		"ls-remote", "--refs", rel.RepoURL)
+	if err != nil {
+		reason := fetchReason(listing)
 		if ctx.Err() != nil {
 			reason = "The repository took too long to fetch."
 		}
 		return "", refs, &fetchError{reason: reason, err: err}
 	}
-	// The fetch prunes, so the store's branches and tags are the repository's.
-	refs = missingRefs(git, rel.WatchRefs)
+	// Names only. The other branches and tags are not downloaded.
+	refs = missingListedRefs(listing, rel.WatchRefs)
+	if spec := fetchSpec(listing, rel.Ref); spec != "" {
+		args := []string{"-c", "credential.helper=", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60",
+			"fetch", "--no-tags", "--force"}
+		if oneCommit {
+			args = append(args, "--depth", "1")
+		}
+		args = append(args, rel.RepoURL, spec)
+		if out, err := git(args...); err != nil {
+			reason := fetchReason(out)
+			if ctx.Err() != nil {
+				reason = "The repository took too long to fetch."
+			}
+			return "", refs, &fetchError{reason: reason, err: err}
+		}
+	}
 
-	sha, err := resolveRef(git, rel)
+	sha, err := resolveRef(git, rel, oneCommit)
 	if err != nil {
 		return "", refs, err
 	}
@@ -350,17 +375,54 @@ func (a *Agent) checkout(ctx context.Context, rel api.Release) (string, refCheck
 	return sha, refs, nil
 }
 
-// missingRefs is which of refs the fetched store has as neither a branch nor a tag.
-func missingRefs(git func(args ...string) (string, error), refs []string) refCheck {
+// missingListedRefs is which of refs the remote listing has as neither a branch nor a tag.
+// The listing is ls-remote output, so the objects behind those names are not in the store.
+func missingListedRefs(listing string, refs []string) refCheck {
 	out := refCheck{checked: true}
 	for _, ref := range refs {
-		branch, _ := git("rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+ref)
-		tag, _ := git("rev-parse", "--verify", "--quiet", "refs/tags/"+ref)
-		if strings.TrimSpace(branch) == "" && strings.TrimSpace(tag) == "" {
+		if !lsRemoteHas(listing, ref) {
 			out.missing = append(out.missing, ref)
 		}
 	}
 	return out
+}
+
+// fetchSpec is the one ref a checkout downloads. A branch wins when the same name is both.
+func fetchSpec(listing, ref string) string {
+	if ref == "" || strings.ContainsAny(ref, " \t:*?[^~") || strings.HasPrefix(ref, "-") {
+		return ""
+	}
+	switch listedRefKind(listing, ref) {
+	case "branch":
+		return "+refs/heads/" + ref + ":refs/remotes/origin/" + ref
+	case "tag":
+		return "+refs/tags/" + ref + ":refs/tags/" + ref
+	}
+	return ""
+}
+
+// listedRefKind reports whether ref is a branch, a tag, or absent in ls-remote output.
+func listedRefKind(listing, ref string) string {
+	branch, tag := false, false
+	for _, line := range strings.Split(listing, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		switch fields[1] {
+		case "refs/heads/" + ref:
+			branch = true
+		case "refs/tags/" + ref, "refs/tags/" + ref + "^{}":
+			tag = true
+		}
+	}
+	if branch {
+		return "branch"
+	}
+	if tag {
+		return "tag"
+	}
+	return ""
 }
 
 // ensureGitDataset makes the service's git object store.
@@ -756,13 +818,19 @@ type refError struct{ ref string }
 
 // resolveRef is the commit a release checks out, after the fetch. The ref may be a branch, a
 // tag or a commit. A pinned commit is checked out exactly, fetched by its hash if no branch has
-// it any more, and is never looked up as a branch or tag.
-func resolveRef(git func(args ...string) (string, error), rel api.Release) (string, error) {
+// it any more, and is never looked up as a branch or tag. oneCommit fetches that hash as a
+// single commit, which is how a new store is filled.
+func resolveRef(git func(args ...string) (string, error), rel api.Release, oneCommit bool) (string, error) {
 	if rel.Commit != "" {
 		sha := ""
 		for attempt := 0; attempt < 2 && sha != rel.Commit; attempt++ {
 			if attempt == 1 {
-				if _, err := git("-c", "credential.helper=", "fetch", "--no-tags", rel.RepoURL, rel.Commit); err != nil {
+				args := []string{"-c", "credential.helper=", "fetch", "--no-tags"}
+				if oneCommit {
+					args = append(args, "--depth", "1")
+				}
+				args = append(args, rel.RepoURL, rel.Commit)
+				if _, err := git(args...); err != nil {
 					break
 				}
 			}

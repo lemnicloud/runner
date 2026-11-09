@@ -28,29 +28,59 @@ func branchRepo(t *testing.T) string {
 	return src
 }
 
-func TestMissingRefs(t *testing.T) {
+func TestMissingListedRefs(t *testing.T) {
+	listing := "aaa\trefs/heads/main\nbbb\trefs/heads/staging\nccc\trefs/tags/v1\n"
+	got := missingListedRefs(listing, []string{"main", "staging", "v1", "gone"})
+	if !got.checked || strings.Join(got.missing, ",") != "gone" {
+		t.Fatalf("missing = %+v", got)
+	}
+	// A branch deleted upstream is absent from the next listing.
+	listing = "aaa\trefs/heads/main\nccc\trefs/tags/v1\n"
+	if got := missingListedRefs(listing, []string{"main", "staging"}); strings.Join(got.missing, ",") != "staging" {
+		t.Fatalf("after delete = %+v", got)
+	}
+}
+
+func TestFetchOneCommit(t *testing.T) {
 	src := branchRepo(t)
+	gitIn(t, src, "commit", "--quiet", "--allow-empty", "-m", "second")
+	first := gitIn(t, src, "rev-parse", "HEAD~1")
+	tip := gitIn(t, src, "rev-parse", "HEAD")
 	store := t.TempDir()
 	gitIn(t, store, "init", "--quiet", "--bare")
 	git := func(args ...string) (string, error) {
 		out, err := exec.Command("git", append([]string{"--git-dir", store}, args...)...).CombinedOutput()
 		return string(out), err
 	}
-	if out, err := git("fetch", "--quiet", "--prune", "--tags", src, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
+	listing, err := git("ls-remote", "--refs", src)
+	if err != nil {
+		t.Fatalf("ls-remote: %v: %s", err, listing)
+	}
+	spec := fetchSpec(listing, "main")
+	if spec != "+refs/heads/main:refs/remotes/origin/main" {
+		t.Fatalf("spec = %q", spec)
+	}
+	if spec := fetchSpec(listing, "v1"); spec != "+refs/tags/v1:refs/tags/v1" {
+		t.Fatalf("tag spec = %q", spec)
+	}
+	if out, err := git("fetch", "--quiet", "--no-tags", "--depth", "1", src, spec); err != nil {
 		t.Fatalf("fetch: %v: %s", err, out)
 	}
-	got := missingRefs(git, []string{"main", "staging", "v1", "gone"})
-	if !got.checked || strings.Join(got.missing, ",") != "gone" {
-		t.Fatalf("missing = %+v", got)
+	if got, err := git("rev-parse", "refs/remotes/origin/main"); err != nil || strings.TrimSpace(got) != tip {
+		t.Fatalf("tip = %q, %v", got, err)
 	}
-
-	// A branch deleted upstream is gone from the store after the next pruning fetch.
-	gitIn(t, src, "branch", "-D", "staging")
-	if out, err := git("fetch", "--quiet", "--prune", "--tags", src, "+refs/heads/*:refs/remotes/origin/*"); err != nil {
-		t.Fatalf("fetch: %v: %s", err, out)
+	if shallow, err := git("rev-parse", "--is-shallow-repository"); err != nil || strings.TrimSpace(shallow) != "true" {
+		t.Fatalf("shallow = %q, %v", shallow, err)
 	}
-	if got := missingRefs(git, []string{"main", "staging"}); strings.Join(got.missing, ",") != "staging" {
-		t.Fatalf("after delete = %+v", got)
+	// The parent commit, the other branch, and the tag were not downloaded.
+	if _, err := git("cat-file", "-t", first); err == nil {
+		t.Fatalf("parent %s was downloaded", first)
+	}
+	if _, err := git("rev-parse", "--verify", "--quiet", "refs/tags/v1"); err == nil {
+		t.Fatal("tag object was downloaded")
+	}
+	if _, err := git("rev-parse", "--verify", "--quiet", "refs/remotes/origin/staging"); err == nil {
+		t.Fatal("staging was downloaded")
 	}
 }
 
