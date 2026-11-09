@@ -40,6 +40,11 @@ func (a *Agent) gitDataset(namespaceID, serviceID string) string {
 	return a.serviceDataset(namespaceID, serviceID) + "/git"
 }
 
+// cacheDataset is the family's build cache, beside the Git store. A branch uses its parent's.
+func (a *Agent) cacheDataset(namespaceID, serviceID string) string {
+	return a.serviceDataset(namespaceID, serviceID) + "/cache"
+}
+
 // cellRepoDataset is the dataset a cell mounts at /srv: its release's checkout, or for an
 // application the empty service dataset.
 func (a *Agent) cellRepoDataset(cell api.Cell) (string, error) {
@@ -69,22 +74,97 @@ func (a *Agent) reconcileReleases(ctx context.Context, snap *api.WatchResponse) 
 			delete(a.state.Builds, id)
 		}
 	}
-	busy := map[string]bool{} // services with a build running: their checkout is in use
-	for _, svc := range a.building {
-		busy[svc] = true
-	}
-	for _, rel := range snap.Releases {
-		if _, running := a.building[rel.ID]; a.done[rel.ID] || running {
+	for _, step := range planReleases(a.cfg.BuildCache, a.building, a.done, snap.Releases) {
+		if step.wait {
+			a.noteCacheWait(snap, step.rel, step.busyKey)
 			continue
 		}
-		if busy[rel.ServiceID] {
-			continue // after the current build
-		}
-		a.report(ctx, "/internal/releases/"+rel.ID+"/status", api.ReleaseStatus{Status: "checking_out"})
-		a.building[rel.ID] = rel.ServiceID
-		busy[rel.ServiceID] = true
-		go a.runCheckout(ctx, snap, rel)
+		a.report(ctx, "/internal/releases/"+step.rel.ID+"/status", api.ReleaseStatus{Status: "checking_out"})
+		a.building[step.rel.ID] = step.rel.ServiceID
+		go a.runCheckout(ctx, snap, step.rel)
 	}
+}
+
+// scheduledRelease is one release this pass either starts or leaves queued.
+// owner is always the release's own service, which is what a.building stores.
+type scheduledRelease struct {
+	rel     api.Release
+	busyKey string
+	wait    bool
+}
+
+// planReleases decides which releases start. With the cache flag on, a family shares
+// one busy key so a branch waits for its parent and the other way around. Other families start.
+func planReleases(buildCache bool, building map[string]string, done map[string]bool, releases []api.Release) []scheduledRelease {
+	byID := map[string]api.Release{}
+	for _, rel := range releases {
+		byID[rel.ID] = rel
+	}
+	busy := map[string]bool{}
+	for id, svc := range building {
+		key := svc
+		if buildCache {
+			if rel, ok := byID[id]; ok {
+				key = rel.GitStoreService()
+			}
+		}
+		busy[key] = true
+	}
+	var out []scheduledRelease
+	for _, rel := range releases {
+		if done[rel.ID] {
+			continue
+		}
+		if _, running := building[rel.ID]; running {
+			continue
+		}
+		key := rel.ServiceID
+		if buildCache {
+			key = rel.GitStoreService()
+		}
+		if busy[key] {
+			out = append(out, scheduledRelease{rel: rel, busyKey: key, wait: true})
+			continue
+		}
+		out = append(out, scheduledRelease{rel: rel, busyKey: key})
+		busy[key] = true
+	}
+	return out
+}
+
+// noteCacheWait writes one build-log line when a release with a build script waits for
+// the family that shares its cache. Releases without a script have no build log.
+func (a *Agent) noteCacheWait(snap *api.WatchResponse, rel api.Release, store string) string {
+	if !a.cfg.BuildCache || rel.BuildScript == "" || a.cacheWaited[rel.ID] {
+		return ""
+	}
+	a.cacheWaited[rel.ID] = true
+	name := cacheWaitSibling(snap, a.building, store)
+	line := fmt.Sprintf("Waiting for %s to finish. It shares this service's build cache.\n", name)
+	if a.logs == nil {
+		return line
+	}
+	a.logs.writeText(buildLogMeta{
+		AccountID:   rel.LogAccountID,
+		NamespaceID: rel.NamespaceID,
+		ServiceID:   rel.ServiceID,
+		ServiceName: rel.ServiceName,
+		ReleaseID:   rel.ID,
+		RunnerID:    snap.Runner.ID,
+	}, line)
+	return line
+}
+
+// cacheWaitSibling is the name of a release already using this family's cache.
+func cacheWaitSibling(snap *api.WatchResponse, building map[string]string, store string) string {
+	for id := range building {
+		for _, rel := range snap.Releases {
+			if rel.ID == id && rel.GitStoreService() == store && rel.ServiceName != "" {
+				return rel.ServiceName
+			}
+		}
+	}
+	return "another service"
 }
 
 // runCheckout prepares a release in the background. A repository host is the tenant's to
@@ -100,6 +180,7 @@ func (a *Agent) runCheckout(ctx context.Context, snap *api.WatchResponse, rel ap
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	delete(a.building, rel.ID)
+	delete(a.cacheWaited, rel.ID)
 	fail := func(err error) {
 		a.done[rel.ID] = true
 		gone := a.destroyReleaseDataset(rel)
@@ -416,6 +497,28 @@ func (a *Agent) measureRepoUsage(snap *api.WatchResponse) {
 		}
 		usage[repo.NamespaceID] = disk
 	}
+	for _, store := range cacheStores(snap) {
+		disk := usage[store.namespaceID]
+		ds := a.serviceDataset(store.namespaceID, store.serviceID)
+		_, haveDataset := space[ds]
+		var datasetUsed int64
+		if haveDataset {
+			datasetUsed = space[ds]["used"]
+		}
+		cache := a.cacheDataset(store.namespaceID, store.serviceID)
+		var cacheUsed int64
+		haveCache := zfsExists(cache)
+		if haveCache {
+			out, err := run("zfs", "get", "-Hp", "-o", "value", "used", cache)
+			if err != nil {
+				a.log.Warn("measuring a build cache", "dataset", cache, "error", err)
+				haveCache = false
+			} else {
+				cacheUsed = int64(atoi(out))
+			}
+		}
+		usage[store.namespaceID] = noteFamilyDataset(disk, store.serviceID, datasetUsed, haveDataset, cacheUsed, haveCache)
+	}
 	// Depth 2 under the root is repos/<namespace>/<service>. Every one is reported, so the
 	// backend can tell which ones it no longer knows.
 	for ds := range space {
@@ -434,6 +537,61 @@ func (a *Agent) measureRepoUsage(snap *api.WatchResponse) {
 		usage[namespaceID] = disk
 	}
 	a.repoUsage = a.withVolumeRoots(usage)
+}
+
+// cacheStore is a service that holds a family's Git store and build cache.
+type cacheStore struct {
+	namespaceID string
+	serviceID   string
+}
+
+// cacheStores is every family store named by a repo or a release. A branch names its parent.
+func cacheStores(snap *api.WatchResponse) []cacheStore {
+	if snap == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []cacheStore
+	add := func(namespaceID, serviceID string) {
+		if namespaceID == "" || serviceID == "" {
+			return
+		}
+		key := namespaceID + "\x00" + serviceID
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, cacheStore{namespaceID: namespaceID, serviceID: serviceID})
+	}
+	for _, repo := range snap.Repos {
+		id := repo.ServiceID
+		if repo.GitStore != "" {
+			id = repo.GitStore
+		}
+		add(repo.NamespaceID, id)
+	}
+	for _, rel := range snap.Releases {
+		add(rel.NamespaceID, rel.GitStoreService())
+	}
+	return out
+}
+
+// noteFamilyDataset records a cache, and the parent dataset when the parent has nothing
+// else on this runner. A service already listed keeps the used value from its own dataset.
+func noteFamilyDataset(disk api.RepoDisk, serviceID string, datasetUsed int64, haveDataset bool, cacheUsed int64, haveCache bool) api.RepoDisk {
+	if disk.Services == nil {
+		disk.Services = map[string]int64{}
+	}
+	if _, ok := disk.Services[serviceID]; !ok && haveDataset {
+		disk.Services[serviceID] = datasetUsed
+	}
+	if haveCache {
+		if disk.Caches == nil {
+			disk.Caches = map[string]int64{}
+		}
+		disk.Caches[serviceID] = cacheUsed
+	}
+	return disk
 }
 
 // withVolumeRoots adds every namespace with a volumes/<namespace>, so an empty one is reported.
@@ -643,7 +801,7 @@ func (e *fetchError) Unwrap() error { return e.err }
 
 // repoStorageFull is what the service's owner sees when the namespace's repository quota, or
 // the disk itself, has no room for a fetch or a checkout.
-const repoStorageFull = "This namespace has run out of repository storage. Make the repository smaller, or ask your administrator for a higher limit."
+const repoStorageFull = "This namespace has run out of repository storage. Clear a build cache, make the repository smaller, or ask your administrator for a higher limit."
 
 // outOfSpace says whether a git or system error is the quota or the disk running out. Git only
 // gives the system's text, which FreeBSD spells "Disc quota exceeded" and Linux "Disk".

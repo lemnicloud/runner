@@ -81,6 +81,7 @@ func snapshotFromProto(s *runnerv1.Snapshot, runnerID string) (*api.WatchRespons
 	for _, r := range s.GetRepos() {
 		out.Repos = append(out.Repos, api.Repo{
 			NamespaceID: r.GetNamespaceId(), ServiceID: r.GetServiceId(), TreeID: r.GetTreeId(), Application: r.GetApplication(),
+			GitStore: r.GetGitStoreServiceId(),
 		})
 	}
 	for _, d := range s.GetDrops() {
@@ -129,6 +130,7 @@ func releaseFromProto(rel *runnerv1.Release) (api.Release, error) {
 		CloneFrom:   rel.GetCloneFrom(),
 		GitUsername: rel.GetGitUsername(), GitPassword: rel.GetGitPassword(), GitSSHKey: rel.GetGitSshKey(),
 		GitStore: rel.GetGitStoreServiceId(), WatchRefs: append([]string(nil), rel.GetWatchRefs()...),
+		BuildCacheGeneration: rel.GetBuildCacheGeneration(),
 	}, nil
 }
 

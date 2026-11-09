@@ -2,11 +2,13 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,8 +63,20 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 	a.log.Info("building", "service", rel.ServiceID, "release", rel.ID, "commit", short(sha))
 
 	subnet := snap.Runner.JailSubnet
+	cachePath, cacheLine, cacheErr := a.prepareBuildCache(rel)
+	if cacheErr != nil {
+		delete(a.state.Builds, rel.ID)
+		delete(a.building, rel.ID)
+		fail("The build cache couldn't be prepared. If this keeps happening, contact your administrator.")
+		a.log.Error("preparing the build cache", "release", rel.ID, "error", cacheErr)
+		return
+	}
 	go func() {
-		err := a.build(ctx, rel, *rv, subnet, index, checkout, buildLogMeta{
+		var cacheEnvs map[string]string
+		if cachePath != "" {
+			cacheEnvs = buildCacheEnvs(snap.Config)
+		}
+		err := a.build(ctx, rel, *rv, subnet, index, checkout, cachePath, cacheLine, cacheEnvs, buildLogMeta{
 			AccountID:   rel.LogAccountID,
 			NamespaceID: rel.NamespaceID,
 			ServiceID:   rel.ServiceID,
@@ -78,6 +92,7 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 		}
 		delete(a.state.Builds, rel.ID)
 		delete(a.building, rel.ID)
+		delete(a.cacheWaited, rel.ID)
 		a.done[rel.ID] = true
 		a.mu.Unlock()
 
@@ -93,7 +108,7 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 }
 
 // build runs a release's build script. Output is shipped as it is written.
-func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersion, subnet string, index int, checkout string, meta buildLogMeta) error {
+func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersion, subnet string, index int, checkout, cachePath, cacheLine string, cacheEnvs map[string]string, meta buildLogMeta) error {
 	if err := requireResourceHiding(); err != nil {
 		return err
 	}
@@ -146,8 +161,12 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	if err := os.MkdirAll(a.cfg.JailConfDir, 0o700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(fstab, []byte(fmt.Sprintf("%s\t%s/srv\tnullfs\trw\t0\t0\n%s\t%s/var/angel-build\tnullfs\tro\t0\t0\n",
-		checkout, root, dir, root)), 0o600); err != nil {
+	if cachePath != "" {
+		if err := prepareCacheDir(root); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(fstab, []byte(buildFstab(checkout, cachePath, root, dir)), 0o600); err != nil {
 		return err
 	}
 	var rules strings.Builder
@@ -194,7 +213,8 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	if err != nil {
 		return err
 	}
-	envFile, err := inputPipe(envScript(accountEnv(rel.BuildEnv, user, home)))
+	env := buildProcessEnv(cachePath, cacheEnvs, rel.BuildEnv, user, home)
+	envFile, err := inputPipe(envScript(env))
 	if err != nil {
 		return err
 	}
@@ -211,6 +231,9 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 		}
 	}}
 	cmd.Stdout, cmd.Stderr = out, out
+	if cacheLine != "" && a.logs != nil {
+		a.logs.writeText(meta, cacheLine+"\n")
+	}
 	err = cmd.Run()
 	out.flush()
 	if ctx.Err() == context.DeadlineExceeded {
@@ -257,4 +280,148 @@ func buildMessage(err error) string {
 		return fmt.Sprintf("The build failed with exit status %d. See the build log.", exit.ExitCode())
 	}
 	return "The build couldn't be started. If this keeps happening, contact your administrator."
+}
+
+// buildFstab mounts the checkout read-write and, when a cache is in use, the family cache.
+func buildFstab(checkout, cachePath, root, dir string) string {
+	lines := fmt.Sprintf("%s\t%s/srv\tnullfs\trw\t0\t0\n", checkout, root)
+	if cachePath != "" {
+		lines += fmt.Sprintf("%s\t%s/var/cache/angel\tnullfs\trw\t0\t0\n", cachePath, root)
+	}
+	lines += fmt.Sprintf("%s\t%s/var/angel-build\tnullfs\tro\t0\t0\n", dir, root)
+	return lines
+}
+
+// buildProcessEnv is the build's environment, weakest first: the cache path, the runner's
+// cache variables, the release's variables, then the account.
+func buildProcessEnv(cachePath string, cacheEnvs, service map[string]string, user, home string) map[string]string {
+	merged := map[string]string{}
+	if cachePath != "" {
+		merged["ANGEL_BUILD_CACHE"] = "/var/cache/angel"
+	}
+	for k, v := range cacheEnvs {
+		merged[k] = v
+	}
+	for k, v := range service {
+		merged[k] = v
+	}
+	return accountEnv(merged, user, home)
+}
+
+func buildCacheEnvs(config map[string]json.RawMessage) map[string]string {
+	raw := config["runner.build_cache_envs"]
+	if len(raw) == 0 {
+		return nil
+	}
+	var obj map[string]string
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return nil
+	}
+	return obj
+}
+
+// prepareCacheDir creates /var/cache/angel in the build clone and refuses a symlink
+// on any path component, the same rule volume mounts use.
+func prepareCacheDir(root string) error {
+	dir := root
+	for _, seg := range []string{"var", "cache", "angel"} {
+		dir = filepath.Join(dir, seg)
+		fi, err := os.Lstat(dir)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case fi.Mode()&os.ModeSymlink != 0:
+			return fmt.Errorf("refusing to mount the build cache through a symlink")
+		case !fi.IsDir():
+			return fmt.Errorf("refusing to mount the build cache onto a file")
+		}
+	}
+	return nil
+}
+
+// prepareBuildCache creates the family's cache when the flag is on. A missing generation
+// property counts as 0. The dataset is replaced only when the number differs.
+func (a *Agent) prepareBuildCache(rel api.Release) (string, string, error) {
+	if !a.cfg.BuildCache {
+		return "", "", nil
+	}
+	id := rel.GitStoreService()
+	ds := a.cacheDataset(rel.NamespaceID, id)
+	exists := zfsExists(ds)
+	prop := "-"
+	if exists {
+		out, err := run("zfs", "get", "-Hp", "-o", "value", "angelcloud:generation", ds)
+		if err != nil {
+			return "", "", err
+		}
+		prop = strings.TrimSpace(out)
+	}
+	recreate, line := cachePlan(prop, rel.BuildCacheGeneration, exists)
+	if recreate && exists {
+		if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+			return "", "", err
+		}
+	}
+	mp, err := a.ensureCacheDataset(rel.NamespaceID, id)
+	if err != nil {
+		return "", "", err
+	}
+	if recreate {
+		if _, err := run("zfs", "set", fmt.Sprintf("angelcloud:generation=%d", rel.BuildCacheGeneration), ds); err != nil {
+			return "", "", err
+		}
+	}
+	return mp, line, nil
+}
+
+// cachePlan says whether the cache dataset must be created, and the first build-log word.
+// A missing property ("-") is generation 0, so a new cache is kept.
+func cachePlan(property string, generation int64, exists bool) (recreate bool, line string) {
+	if !exists {
+		return true, "empty"
+	}
+	if cacheGeneration(property) != generation {
+		return true, "cleared on request"
+	}
+	return false, "warm"
+}
+
+func cacheGeneration(raw string) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "-" {
+		return 0
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// ensureCacheDataset creates the cache beside the Git store and gives it to the build user.
+func (a *Agent) ensureCacheDataset(namespaceID, serviceID string) (string, error) {
+	if err := a.ensureServiceDataset(namespaceID, serviceID); err != nil {
+		return "", err
+	}
+	ds := a.cacheDataset(namespaceID, serviceID)
+	if !zfsExists(ds) {
+		if _, err := run("zfs", "create", ds); err != nil {
+			return "", err
+		}
+	}
+	mp, err := zfsMountpoint(ds)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Chown(mp, svcUID, svcUID); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(mp, 0o700); err != nil {
+		return "", err
+	}
+	return mp, nil
 }

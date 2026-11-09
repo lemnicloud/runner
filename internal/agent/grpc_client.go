@@ -230,7 +230,7 @@ func (a *Agent) heartbeatMsg() *runnerv1.RunnerToBackend {
 	if usage != nil {
 		hb.RepoUsage = &runnerv1.RepoUsage{ByNamespace: map[string]*runnerv1.RepoDisk{}}
 		for ns, disk := range usage {
-			hb.RepoUsage.ByNamespace[ns] = &runnerv1.RepoDisk{Used: disk.Used, Services: disk.Services, Datasets: disk.Datasets, VolumeRoot: disk.VolumeRoot}
+			hb.RepoUsage.ByNamespace[ns] = &runnerv1.RepoDisk{Used: disk.Used, Services: disk.Services, Datasets: disk.Datasets, VolumeRoot: disk.VolumeRoot, Caches: disk.Caches}
 		}
 	}
 	return &runnerv1.RunnerToBackend{Body: &runnerv1.RunnerToBackend_Heartbeat{Heartbeat: hb}}

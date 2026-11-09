@@ -40,6 +40,8 @@ type Agent struct {
 	reportedVolumes map[string]api.VolumeStatus
 	// Checkouts and builds running in this process: release → service.
 	building map[string]string
+	// Releases already told they are waiting on a shared build cache.
+	cacheWaited map[string]bool
 	// Limits checkouts running at once.
 	checkoutSlots chan struct{}
 	// One lock per Git object store (a service id): a checkout updates its refs, HEAD and
@@ -78,7 +80,7 @@ type Agent struct {
 }
 
 func New(cfg *Config, log *slog.Logger) *Agent {
-	return &Agent{cfg: cfg, log: log, reported: map[string]api.CellStatus{}, done: map[string]bool{}, reportedVolumes: map[string]api.VolumeStatus{}, building: map[string]string{}, checkoutSlots: make(chan struct{}, checkoutSlots)}
+	return &Agent{cfg: cfg, log: log, reported: map[string]api.CellStatus{}, done: map[string]bool{}, reportedVolumes: map[string]api.VolumeStatus{}, building: map[string]string{}, cacheWaited: map[string]bool{}, checkoutSlots: make(chan struct{}, checkoutSlots)}
 }
 
 func (a *Agent) Run(ctx context.Context) error {

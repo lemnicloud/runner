@@ -39,6 +39,9 @@ type Config struct {
 	GRPCServerName string `json:"grpc_server_name,omitempty"`
 	// GRPCPlaintext is allowed only when GRPCTarget is a loopback address.
 	GRPCPlaintext bool `json:"grpc_plaintext,omitempty"`
+	// BuildCache mounts one cache per service family into build jails. Off leaves
+	// checkouts and builds as they are.
+	BuildCache bool `json:"build_cache"`
 }
 
 func LoadConfig(path string) (*Config, error) {
