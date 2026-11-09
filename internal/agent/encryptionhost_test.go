@@ -291,11 +291,18 @@ func TestEncryptionOnHost(t *testing.T) {
 		}
 		ds2 := a.releaseDataset("ns2", "svc", "r2")
 		wantProp(t, ds2, "encryptionroot", repos)
-		wantProp(t, ds2, "origin", a.releaseDataset("ns2", "svc", "r1")+"@next")
+		wantProp(t, ds2, "origin", a.releaseDataset("ns2", "svc", "r1")+"@r2")
 		a.promoteRelease(r2)
 		wantProp(t, ds2, "origin", "-")
+		kept := ds2 + "@r2"
+		if !zfsExists(kept) {
+			t.Fatal("promoted snapshot missing")
+		}
 		if !a.destroyReleaseDataset(r1) {
 			t.Fatal("couldn't destroy the old checkout")
+		}
+		if zfsExists(kept) {
+			t.Fatal("clone snapshot still exists after the old checkout was destroyed")
 		}
 		dir, err = zfsMountpoint(ds2)
 		if err != nil {

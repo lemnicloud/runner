@@ -567,7 +567,12 @@ func (a *Agent) createReleaseDataset(rel api.Release) error {
 	if rel.CloneFrom != "" && rel.CloneFrom != rel.ID {
 		src := a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.CloneFrom)
 		if zfsExists(src) {
-			snap := src + "@next"
+			// Named for this release, so a snapshot left by an earlier clone is never
+			// reused. That leftover is the previous tree, not the files here now.
+			snap := src + "@" + rel.ID
+			if strings.ContainsAny(rel.ID, "@/ \t") || rel.ID == "" {
+				return fmt.Errorf("release id %q cannot name a snapshot", rel.ID)
+			}
 			if !zfsExists(snap) {
 				if _, err := run("zfs", "snapshot", snap); err != nil {
 					return err
@@ -598,16 +603,78 @@ func (a *Agent) promoteRelease(rel api.Release) {
 }
 
 // destroyReleaseDataset removes a release's checkout. It reports whether the dataset is gone.
+// The snapshot it was cloned from goes with it, once nothing else is cloned from that snapshot.
 func (a *Agent) destroyReleaseDataset(rel api.Release) bool {
 	ds := a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID)
 	if !zfsExists(ds) {
 		return true
 	}
+	origin := zfsOrigin(ds)
 	_, err := run("zfs", "destroy", "-r", ds)
 	if err != nil {
 		a.log.Error("destroying checkout", "release", rel.ID, "error", err)
+		return false
 	}
-	return err == nil
+	a.dropCloneSnapshot(origin)
+	return true
+}
+
+// zfsOrigin is the snapshot a dataset was cloned from. Empty when it is not a clone.
+func zfsOrigin(dataset string) string {
+	out, err := run("zfs", "get", "-Hp", "-o", "value", "origin", dataset)
+	if err != nil {
+		return ""
+	}
+	origin := strings.TrimSpace(out)
+	if origin == "" || origin == "-" {
+		return ""
+	}
+	return origin
+}
+
+// dropCloneSnapshot removes a checkout's origin snapshot once no clone still uses it.
+func (a *Agent) dropCloneSnapshot(origin string) {
+	if origin == "" || !strings.HasPrefix(origin, a.cfg.ZFSPrefix+"/repos/") {
+		return
+	}
+	if snapshotHasClones(origin) || !zfsExists(origin) {
+		return
+	}
+	if _, err := run("zfs", "destroy", origin); err != nil {
+		a.log.Error("removing checkout snapshot", "snapshot", origin, "error", err)
+	}
+}
+
+// dropLingeringCloneSnapshots removes @next snapshots nothing is cloned from.
+// Older runners left that snapshot on the new checkout after the previous one was destroyed.
+func (a *Agent) dropLingeringCloneSnapshots() {
+	root := a.cfg.ZFSPrefix + "/repos"
+	if !zfsExists(root) {
+		return
+	}
+	out, err := run("zfs", "list", "-H", "-t", "snapshot", "-o", "name", "-r", root)
+	if err != nil {
+		if !strings.Contains(err.Error(), "no datasets available") {
+			a.log.Error("listing checkout snapshots", "error", err)
+		}
+		return
+	}
+	for _, name := range strings.Split(strings.TrimSpace(out), "\n") {
+		if strings.HasSuffix(name, "@next") {
+			a.dropCloneSnapshot(name)
+		}
+	}
+}
+
+// snapshotHasClones reports whether a snapshot is still the origin of a dataset.
+// A missing snapshot, or one we cannot read, is treated as in use.
+func snapshotHasClones(snap string) bool {
+	out, err := run("zfs", "get", "-Hp", "-o", "value", "clones", snap)
+	if err != nil {
+		return true
+	}
+	clones := strings.TrimSpace(out)
+	return clones != "" && clones != "-"
 }
 
 // reconcileQuotas creates repos/<namespace> and sets its quota from the watch.
@@ -631,16 +698,16 @@ func (a *Agent) reconcileQuotas(snap *api.WatchResponse) {
 // reconcileDrops destroys the release datasets the backend has marked, and only those.
 func (a *Agent) reconcileDrops(ctx context.Context, snap *api.WatchResponse) {
 	for _, d := range snap.Drops {
-		ds := a.releaseDataset(d.NamespaceID, d.ServiceID, d.ID)
-		if zfsExists(ds) {
-			if _, err := run("zfs", "destroy", "-r", ds); err != nil {
-				a.log.Error("destroying checkout", "release", d.ID, "error", err)
-				continue
-			}
+		existed := zfsExists(a.releaseDataset(d.NamespaceID, d.ServiceID, d.ID))
+		if !a.destroyReleaseDataset(api.Release{ID: d.ID, NamespaceID: d.NamespaceID, ServiceID: d.ServiceID}) {
+			continue
+		}
+		if existed {
 			a.log.Info("checkout destroyed", "release", d.ID)
 		}
 		a.report(ctx, "/internal/releases/"+d.ID+"/status", api.ReleaseStatus{DatasetGone: true})
 	}
+	a.dropLingeringCloneSnapshots()
 }
 
 // measureRepoUsage records zfs used for each namespace dataset and each service under it,
