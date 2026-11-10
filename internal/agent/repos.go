@@ -188,6 +188,14 @@ func (a *Agent) runCheckout(ctx context.Context, snap *api.WatchResponse, rel ap
 	a.checkoutSlots <- struct{}{}
 	checkoutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkoutTimeout)
 	sha, refs, err := a.prepareRelease(checkoutCtx, rel)
+	if err == nil && rel.Compiled && rel.BuildScript == "" {
+		mount, merr := zfsMountpoint(a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID))
+		if merr != nil {
+			err = publishFail(merr)
+		} else if _, perr := a.publishCompiled(rel, mount); perr != nil {
+			err = perr
+		}
+	}
 	cancel()
 	<-a.checkoutSlots
 
@@ -231,6 +239,9 @@ func (r refCheck) apply(s api.ReleaseStatus) api.ReleaseStatus {
 }
 
 func (a *Agent) prepareRelease(ctx context.Context, rel api.Release) (string, refCheck, error) {
+	if err := a.recoverCompiledSwap(rel); err != nil {
+		return "", refCheck{}, err
+	}
 	if rel.SourceFilename != "" {
 		sha, err := a.writeEditorSource(rel)
 		return sha, refCheck{}, err
@@ -689,17 +700,27 @@ func (a *Agent) promoteRelease(rel api.Release) {
 // The snapshot it was cloned from goes with it, once nothing else is cloned from that snapshot.
 func (a *Agent) destroyReleaseDataset(rel api.Release) bool {
 	ds := a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID)
-	if !zfsExists(ds) {
-		return true
+	gone := true
+	if zfsExists(ds) {
+		origin := zfsOrigin(ds)
+		if _, err := run("zfs", "destroy", "-r", ds); err != nil {
+			a.log.Error("destroying checkout", "release", rel.ID, "error", err)
+			gone = false
+		} else {
+			a.dropCloneSnapshot(origin)
+		}
 	}
-	origin := zfsOrigin(ds)
-	_, err := run("zfs", "destroy", "-r", ds)
-	if err != nil {
-		a.log.Error("destroying checkout", "release", rel.ID, "error", err)
-		return false
+	// A compiled publish names these beside the checkout. Drop them with it.
+	for _, extra := range []string{ds + "-bin", ds + "-full"} {
+		if !zfsExists(extra) {
+			continue
+		}
+		if _, err := run("zfs", "destroy", "-r", extra); err != nil {
+			a.log.Error("destroying compiled dataset", "release", rel.ID, "dataset", extra, "error", err)
+			gone = false
+		}
 	}
-	a.dropCloneSnapshot(origin)
-	return true
+	return gone
 }
 
 // zfsOrigin is the snapshot a dataset was cloned from. Empty when it is not a clone.
@@ -1190,7 +1211,10 @@ func checkoutMessage(err error) string {
 	var fe *fetchError
 	var re *refError
 	var ce *commitError
+	var pub *publishError
 	switch {
+	case errors.As(err, &pub):
+		return pub.reason
 	case errors.As(err, &fe):
 		return fe.reason
 	case errors.As(err, &re):

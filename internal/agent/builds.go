@@ -80,15 +80,30 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 		if cachePath != "" {
 			cacheEnvs = buildCacheEnvs(snap.Config)
 		}
-		err := a.build(ctx, rel, *rv, subnet, index, checkout, cachePath, cacheLine, cacheEnvs, buildLogMeta{
+		meta := buildLogMeta{
 			AccountID:   rel.LogAccountID,
 			NamespaceID: rel.NamespaceID,
 			ServiceID:   rel.ServiceID,
 			ServiceName: rel.ServiceName,
 			ReleaseID:   rel.ID,
 			RunnerID:    snap.Runner.ID,
-		})
+		}
+		err := a.build(ctx, rel, *rv, subnet, index, checkout, cachePath, cacheLine, cacheEnvs, meta)
 		garbage := a.teardownBuild(rel.ID, index)
+		// Publish while this release still holds the family's turn, so the next checkout
+		// cannot clone the dataset mid-swap.
+		if err == nil && rel.Compiled {
+			mount, merr := zfsMountpoint(a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID))
+			if merr != nil {
+				err = publishFail(merr)
+			} else {
+				var n int64
+				n, err = a.publishCompiled(rel, mount)
+				if err == nil && a.logs != nil {
+					a.logs.writeText(meta, fmt.Sprintf("publishing %s (%d bytes)\n", rel.TargetBinary, n))
+				}
+			}
+		}
 
 		a.mu.Lock()
 		if garbage != "" {
@@ -277,7 +292,10 @@ var errBuildTimeout = errors.New("build timed out")
 // buildMessage explains a failed build to the service's owner. The log is in VictoriaLogs.
 func buildMessage(err error) string {
 	var exit *exec.ExitError
+	var pub *publishError
 	switch {
+	case errors.As(err, &pub):
+		return pub.reason
 	case errors.Is(err, errBuildTimeout):
 		return fmt.Sprintf("The build took longer than %d minutes.", int(buildTimeout.Minutes()))
 	case errors.As(err, &exit):
