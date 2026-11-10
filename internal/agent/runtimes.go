@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -277,6 +278,15 @@ func (a *Agent) buildTemplate(ctx context.Context, runnerID string, rv api.Runti
 		}
 		if rv.HasParent {
 			origin := a.zfsName(rv.ParentSnapshot)
+			// zfs clone does not create missing parents. The first child version of a
+			// runtime has no templates/<runtime> dataset yet.
+			parent := path.Dir(ds)
+			if !zfsExists(parent) {
+				emit("Creating parent dataset " + parent)
+				if err := step("zfs", "create", "-p", parent); err != nil {
+					return err
+				}
+			}
 			emit("Cloning parent snapshot " + origin)
 			if err := step("zfs", "clone", origin, ds); err != nil {
 				return err
