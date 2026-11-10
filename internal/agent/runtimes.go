@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,7 +42,8 @@ func (a *Agent) templateDataset(rv api.RuntimeVersion) (dataset, snapshot string
 	return ds, snap
 }
 
-// reconcileRuntimes builds queued runtime versions for this runner's pool.
+// reconcileRuntimes starts at most one template build. The build runs outside
+// a.mu, so heartbeats, cells, and deploys keep moving while packages install.
 func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) {
 	seen := map[string]bool{}
 	for _, rv := range snap.Runtimes {
@@ -58,18 +60,12 @@ func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) 
 			a.reportRuntime(ctx, rv, "ready")
 			continue
 		}
-		a.log.Info("building runtime version", "runtime", rv.Runtime, "version", rv.Version)
-		if err := a.buildTemplate(ctx, snap.Runner.ID, rv); err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			a.log.Error("runtime build failed", "runtime", rv.Runtime, "version", rv.Version, "runtime_version", rv.ID, "error", err)
-			a.failRuntimeBuild(ctx, rv, ds)
+		if a.runtimeBuilding != "" {
 			continue
 		}
-		delete(a.runtimeBuildFailed, rv.ID)
-		a.reportRuntime(ctx, rv, "ready")
-		a.log.Info("runtime version ready", "runtime", rv.Runtime, "version", rv.Version)
+		a.runtimeBuilding = rv.ID
+		a.log.Info("building runtime version", "runtime", rv.Runtime, "version", rv.Version)
+		go a.finishRuntimeBuild(ctx, snap.Runner.ID, rv)
 	}
 	for id, ds := range a.runtimeBuildFailed {
 		if seen[id] {
@@ -80,6 +76,41 @@ func (a *Agent) reconcileRuntimes(ctx context.Context, snap *api.WatchResponse) 
 		}
 	}
 	a.destroyRetiredRuntimes(ctx, snap)
+}
+
+// finishRuntimeBuild runs one template build and reports the result. It does not
+// hold a.mu while packages install. A shutdown leaves the version building so the
+// next start can retry it.
+func (a *Agent) finishRuntimeBuild(ctx context.Context, runnerID string, rv api.RuntimeVersion) {
+	err := a.buildTemplate(ctx, runnerID, rv)
+	ds, _ := a.templateDataset(rv)
+	if err != nil && ctx.Err() == nil {
+		a.log.Error("runtime build failed", "runtime", rv.Runtime, "version", rv.Version, "runtime_version", rv.ID, "error", err)
+		a.destroyFailedRuntime(rv.ID, ds)
+	}
+	a.mu.Lock()
+	if a.runtimeBuilding == rv.ID {
+		a.runtimeBuilding = ""
+	}
+	reportFail := false
+	if err != nil {
+		if ctx.Err() == nil {
+			if a.runtimeBuildFailed == nil {
+				a.runtimeBuildFailed = map[string]string{}
+			}
+			a.runtimeBuildFailed[rv.ID] = ds
+			reportFail = true
+		}
+		a.mu.Unlock()
+		if reportFail {
+			a.reportRuntime(ctx, rv, "failed")
+		}
+		return
+	}
+	delete(a.runtimeBuildFailed, rv.ID)
+	a.mu.Unlock()
+	a.reportRuntime(ctx, rv, "ready")
+	a.log.Info("runtime version ready", "runtime", rv.Runtime, "version", rv.Version)
 }
 
 // runtimePass chooses what to do with one runtime version on this pass.
@@ -105,17 +136,6 @@ func runtimePass(rv api.RuntimeVersion, failed, snapshotExists, parentLocal bool
 		return "wait"
 	}
 	return "build"
-}
-
-// failRuntimeBuild records the failure, reports it, and removes the partial dataset.
-// The version stays failed even when the dataset is busy and the removal has to wait.
-func (a *Agent) failRuntimeBuild(ctx context.Context, rv api.RuntimeVersion, ds string) {
-	if a.runtimeBuildFailed == nil {
-		a.runtimeBuildFailed = map[string]string{}
-	}
-	a.runtimeBuildFailed[rv.ID] = ds
-	a.reportRuntime(ctx, rv, "failed")
-	a.destroyFailedRuntime(rv.ID, ds)
 }
 
 // destroyFailedRuntime removes a failed build's dataset. It reports true when nothing is left.
@@ -428,6 +448,13 @@ func (a *Agent) buildTemplate(ctx context.Context, runnerID string, rv api.Runti
 	}); err != nil {
 		return err
 	}
+	if err := progress.stage("Audit installed packages", func() error {
+		audit := a.auditPackages(meta, root)
+		removeFetchedVulnDB(root)
+		return writeRuntimeAudit(root, audit)
+	}); err != nil {
+		return err
+	}
 	return progress.stage("Clean package caches and publish read-only snapshot", func() error {
 		for _, dir := range []string{"var/cache/pkg", "var/db/pkg/repos"} {
 			emit("Removing /" + dir)
@@ -464,6 +491,163 @@ func (a *Agent) checkLibraries(meta buildLogMeta, root string) error {
 	return nil
 }
 
+// runtimeAdvisory is one package pkg audit reported.
+type runtimeAdvisory struct {
+	Package string `json:"package"`
+	Summary string `json:"summary,omitempty"`
+	CVE     string `json:"cve,omitempty"`
+	URL     string `json:"url,omitempty"`
+}
+
+// runtimeAudit is the object stored on runtime_versions.audit.
+// Advisories do not fail the build. A fetch failure is recorded and the version still publishes.
+type runtimeAudit struct {
+	Vulnerable []runtimeAdvisory `json:"vulnerable"`
+	Error      string            `json:"error,omitempty"`
+}
+
+// auditPackages runs pkg audit -F. Exit 0 and exit 1 are a finished audit.
+// Any other failure is stored on the result so a missing advisory list does not fail the build.
+func (a *Agent) auditPackages(meta buildLogMeta, root string) runtimeAudit {
+	meta.CommandLabel = "package audit"
+	out, err := a.runCapture(meta, "pkg", "--rootdir", root, "audit", "-F")
+	result := runtimeAuditResult(out, err)
+	if a.logs == nil {
+		return result
+	}
+	switch {
+	case result.Error != "":
+		a.logs.writeText(meta, "Package audit could not be completed. The version will still be published.")
+	case len(result.Vulnerable) == 0:
+		a.logs.writeText(meta, "Package audit: no vulnerable packages")
+	default:
+		a.logs.writeText(meta, fmt.Sprintf("Package audit: %d vulnerable packages. The version will still be published.", len(result.Vulnerable)))
+	}
+	return result
+}
+
+// runtimeAuditResult turns pkg audit output into the record stored on the version.
+// Exit 1 means pkg found advisories. A missing command or a failed fetch sets Error.
+func runtimeAuditResult(output string, err error) runtimeAudit {
+	code, ok := commandExitCode(err)
+	if err == nil || (ok && code == 1) {
+		return parsePkgAudit(output)
+	}
+	result := parsePkgAudit(output)
+	result.Error = err.Error()
+	return result
+}
+
+// parsePkgAudit reads the text pkg audit prints. Fetch progress and a clean summary are ignored.
+func parsePkgAudit(output string) runtimeAudit {
+	var current *runtimeAdvisory
+	var items []runtimeAdvisory
+	flush := func() {
+		if current == nil {
+			return
+		}
+		items = append(items, *current)
+		current = nil
+	}
+	for _, line := range strings.Split(output, "\n") {
+		field := strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if name, ok := strings.CutSuffix(field, " is vulnerable:"); ok && name != "" && !strings.Contains(name, " ") {
+			flush()
+			current = &runtimeAdvisory{Package: name}
+			continue
+		}
+		if current == nil || field == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(field, "CVE:"):
+			cve := strings.TrimSpace(strings.TrimPrefix(field, "CVE:"))
+			if cve == "" {
+				continue
+			}
+			if current.CVE == "" {
+				current.CVE = cve
+			} else {
+				current.CVE += ", " + cve
+			}
+		case strings.HasPrefix(field, "WWW:"):
+			current.URL = strings.TrimSpace(strings.TrimPrefix(field, "WWW:"))
+		default:
+			if current.Summary == "" {
+				current.Summary = field
+			}
+		}
+	}
+	flush()
+	if items == nil {
+		items = []runtimeAdvisory{}
+	}
+	return runtimeAudit{Vulnerable: items}
+}
+
+// removeFetchedVulnDB drops the advisory database pkg audit -F wrote into the template.
+// The result lives on the version record. local.sqlite stays.
+func removeFetchedVulnDB(root string) {
+	if !filepath.IsAbs(root) {
+		return
+	}
+	for _, name := range []string{"vuln.xml", "vuln.xml.zst", "vuln.xml.xz"} {
+		_ = os.Remove(filepath.Join(root, "var/db/pkg", name))
+	}
+}
+
+// writeRuntimeAudit stores the audit inside the template so a later ready report can read it
+// after the in-memory build result is gone. Symlinks are refused, the same rule as the build cache.
+func writeRuntimeAudit(root string, audit runtimeAudit) error {
+	if !filepath.IsAbs(root) {
+		return fmt.Errorf("audit root is not absolute")
+	}
+	if audit.Vulnerable == nil {
+		audit.Vulnerable = []runtimeAdvisory{}
+	}
+	dir := root
+	for _, seg := range []string{"var", "db", "angel"} {
+		dir = filepath.Join(dir, seg)
+		fi, err := os.Lstat(dir)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			if err := os.Mkdir(dir, 0o755); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case fi.Mode()&os.ModeSymlink != 0:
+			return fmt.Errorf("refusing to write the package audit through a symlink")
+		case !fi.IsDir():
+			return fmt.Errorf("refusing to write the package audit onto a file")
+		}
+	}
+	body, err := json.Marshal(audit)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "audit.json"), append(body, '\n'), 0o644)
+}
+
+// readRuntimeAudit loads the audit written before the template was published.
+func readRuntimeAudit(root string) (runtimeAudit, bool) {
+	if !filepath.IsAbs(root) {
+		return runtimeAudit{}, false
+	}
+	body, err := os.ReadFile(filepath.Join(root, "var/db/angel/audit.json"))
+	if err != nil {
+		return runtimeAudit{}, false
+	}
+	var audit runtimeAudit
+	if json.Unmarshal(body, &audit) != nil {
+		return runtimeAudit{}, false
+	}
+	if audit.Vulnerable == nil {
+		audit.Vulnerable = []runtimeAdvisory{}
+	}
+	return audit, true
+}
+
 func (a *Agent) reportRuntimeDestroyed(ctx context.Context, rv api.RuntimeVersion) {
 	a.report(ctx, "/internal/runtime-versions/"+rv.ID+"/status", map[string]any{"destroyed": true})
 }
@@ -489,6 +673,9 @@ func (a *Agent) reportRuntime(ctx context.Context, rv api.RuntimeVersion, status
 		body["size_bytes"] = atoi(size)
 		body["total_bytes"] = atoi(referenced)
 		body["packages"] = strings.Fields(pkgs)
+		if audit, ok := readRuntimeAudit(root); ok {
+			body["audit"] = audit
+		}
 	}
 	if rv.ParentVersion != "" {
 		body["parent_version"] = rv.ParentVersion

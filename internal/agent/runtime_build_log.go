@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-const runtimeBuildStages = 12
+const runtimeBuildStages = 13
 
 type runtimeBuildProgress struct {
 	emit    func(string)

@@ -61,6 +61,9 @@ type Agent struct {
 	// runtimeBuildFailed is a runtime version this process already failed, and the
 	// dataset to remove. A snapshot that still says building must not start it again.
 	runtimeBuildFailed map[string]string
+	// runtimeBuilding is the runtime version whose template build is running.
+	// Reconcile starts at most one. The build itself does not hold a.mu.
+	runtimeBuilding string
 	// Volumes being filled with another volume's files, by id.
 	volumeCopies sync.Map
 	// What /metrics reports on, as of the last reconcile.

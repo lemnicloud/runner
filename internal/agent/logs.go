@@ -635,15 +635,41 @@ func (a *Agent) execLogged(meta buildLogMeta, keep *bytes.Buffer, name string, a
 	return result
 }
 
+// exitStatusError keeps a command's exit status available without changing the
+// message operators already see in the build log.
+type exitStatusError struct {
+	name string
+	code int
+	err  error
+}
+
+func (e *exitStatusError) Error() string {
+	return fmt.Sprintf("%s failed (exit status %d)", e.name, e.code)
+}
+
+func (e *exitStatusError) Unwrap() error { return e.err }
+
 func commandError(name string, err error) error {
 	if err == nil {
 		return nil
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
-		return fmt.Errorf("%s failed (exit status %d)", name, exit.ExitCode())
+		return &exitStatusError{name: name, code: exit.ExitCode(), err: err}
 	}
 	return fmt.Errorf("%s failed: %s", name, err.Error())
+}
+
+// commandExitCode is the process exit status of a commandError result.
+func commandExitCode(err error) (int, bool) {
+	if err == nil {
+		return 0, true
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return exit.ExitCode(), true
+	}
+	return 0, false
 }
 
 func limitLogMessage(message string) (string, bool) {
