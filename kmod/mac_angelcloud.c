@@ -20,7 +20,7 @@
 
 #include <security/mac/mac_policy.h>
 
-#define ANGELCLOUD_POLICY_VERSION "4"
+#define ANGELCLOUD_POLICY_VERSION "5"
 
 static SYSCTL_NODE(_security_mac, OID_AUTO, angelcloud,
     CTLFLAG_RD | CTLFLAG_MPSAFE, 0, "AngelCloud resource filter");
@@ -178,9 +178,10 @@ angelcloud_system_check_sysctl(struct ucred *cred, struct sysctl_oid *oidp,
 /*
  * With enforce_statfs=1 FreeBSD considers every mount below the jail root
  * visible.  AngelCloud mounts the release at /srv, private runtime state at
- * /var/run, and customer volumes strictly below /srv.  Expose only the last
- * group: getfsstat(2) omits every rejected mount and direct statfs(2) calls on
- * the root or release fail with EPERM.
+ * /var/run, scratch at /tmp and /var/tmp, and customer volumes strictly below
+ * /srv.  Expose scratch and customer volumes.  getfsstat(2) omits every
+ * rejected mount and direct statfs(2) calls on the root or release fail
+ * with EPERM.
  */
 static int
 angelcloud_mount_check_stat(struct ucred *cred, struct mount *mp,
@@ -196,6 +197,8 @@ angelcloud_mount_check_stat(struct ucred *cred, struct mount *mp,
 	rootlen = strlen(root);
 	if (rootlen > 1 && strncmp(mountpoint, root, rootlen) == 0) {
 		suffix = mountpoint + rootlen;
+		if (strcmp(suffix, "/tmp") == 0 || strcmp(suffix, "/var/tmp") == 0)
+			return (0);
 		if (strncmp(suffix, "/srv/", sizeof("/srv/") - 1) == 0 &&
 		    suffix[sizeof("/srv/") - 1] != '\0')
 			return (0);

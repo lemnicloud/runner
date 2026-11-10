@@ -26,7 +26,7 @@
     acr_grpc_target: 127.0.0.1:7443
     acr_grpc_plaintext: true
     acr_dist_site: https://download.freebsd.org/releases
-    acr_kmod_version: "4"
+    acr_kmod_version: "5"
     acr_kmod_dir: "{{ acr_root }}/data/kmod"
 
   # angelcloud's runner: runs cells (one jail each) from the backend's desired state.

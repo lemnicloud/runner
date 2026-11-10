@@ -365,7 +365,7 @@ func (a *Agent) buildTemplate(ctx context.Context, runnerID string, rv api.Runti
 			emit("Skipped shared directories: cloned from the parent")
 			return nil
 		}
-		for _, dir := range []string{"srv", "var/run", "tmp"} {
+		for _, dir := range []string{"srv", "var/run", "tmp", "var/tmp"} {
 			emit(fmt.Sprintf("Creating /%s mode=0755", dir))
 			if err := os.MkdirAll(filepath.Join(root, dir), 0755); err != nil {
 				return fmt.Errorf("create /%s: %w", dir, err)

@@ -13,6 +13,8 @@ type state struct {
 	Cells map[string]*localCell `json:"cells"`
 	// Datasets of stopped jails still waiting to be destroyed.
 	Garbage []string `json:"garbage"`
+	// Scratch tmpfs mounts still busy after their jail was removed.
+	Scratch []string `json:"scratch,omitempty"`
 	// Builds in progress, by release: the address index each one holds.
 	Builds map[string]int `json:"builds"`
 }

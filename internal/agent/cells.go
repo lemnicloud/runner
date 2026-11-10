@@ -22,6 +22,14 @@ import (
 // the env file, which svc alone can read: the workload loads it after dropping privileges.
 // It also contains the runner-owned syslog socket exposed as /var/run/log in the jail.
 func privateDir(id string) string           { return "/var/run/angel/" + id }
+
+// scratchRoot is the parent of per-generation scratch tmpfs mounts. It is not the
+// /var/run/angel tmpfs, which holds secrets. mode 0700 so only root can walk to a cell's scratch.
+const scratchRoot = "/var/run/angel-tmp"
+
+func scratchDir(id string, gen int) string {
+	return fmt.Sprintf("%s/%s-g%d", scratchRoot, id, gen)
+}
 func (a *Agent) confPath(id string) string  { return filepath.Join(a.cfg.JailConfDir, id+".conf") }
 func (a *Agent) fstabPath(id string) string { return filepath.Join(a.cfg.JailConfDir, id+".fstab") }
 
@@ -297,13 +305,22 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 		return err
 	}
 
-	// /srv first, then the volumes on top of it, then the private tmpfs directory.
+	// /srv first, then the volumes on top of it, then the private tmpfs directory, then scratch.
 	volumes, err := a.volumeMounts(cell, repo, root)
 	if err != nil {
 		return err
 	}
-	fstab := fmt.Sprintf("%s\t%s/srv\tnullfs\tro\t0\t0\n%s%s\t%s/var/run\tnullfs\trw\t0\t0\n",
-		repo, root, volumes, privateDir(id), root)
+	scratchHost, err := a.mountScratch(id, lc.Generation, scratchMB(cell.PlacedResources))
+	if err != nil {
+		return err
+	}
+	scratch, err := scratchLines(root, scratchHost)
+	if err != nil {
+		a.releaseScratch(scratchHost)
+		return err
+	}
+	fstab := fmt.Sprintf("%s\t%s/srv\tnullfs\tro\t0\t0\n%s%s\t%s/var/run\tnullfs\trw\t0\t0\n%s",
+		repo, root, volumes, privateDir(id), root, scratch)
 	if err := os.WriteFile(a.fstabPath(id), []byte(fstab), 0o600); err != nil {
 		return err
 	}
@@ -317,7 +334,7 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 	mount.devfs;
 	devfs_ruleset = 10;
 	mount.fstab = "%s";
-	# mac_angelcloud exposes only customer volume mounts below /srv.
+	# mac_angelcloud exposes customer volumes below /srv, plus /tmp and /var/tmp.
 	enforce_statfs = 1;
 	securelevel = 2;
 	children.max = 0;
@@ -493,12 +510,15 @@ func (a *Agent) stopCell(id string) error {
 	if ds := a.jailDataset(id, lc.Generation); zfsExists(ds) {
 		a.state.Garbage = append(a.state.Garbage, ds)
 	}
+	a.releaseScratch(scratchDir(id, lc.Generation))
 	a.collectGarbage()
 	return nil
 }
 
-// collectGarbage destroys the datasets of old jails that have finished dying.
+// collectGarbage destroys the datasets of old jails that have finished dying,
+// and retries scratch tmpfs mounts a dying jail was still holding.
 func (a *Agent) collectGarbage() {
+	a.collectScratch()
 	var left []string
 	for _, ds := range a.state.Garbage {
 		if zfsExists(ds) {
@@ -508,6 +528,122 @@ func (a *Agent) collectGarbage() {
 		}
 	}
 	a.state.Garbage = left
+}
+
+// scratchMB is the scratch cap from a cell's placed resources, in MB.
+// Missing means an older cell, which gets no scratch mount.
+func scratchMB(raw json.RawMessage) int {
+	var placed struct {
+		TmpfsMB int `json:"tmpfs_mb"`
+	}
+	if err := json.Unmarshal(raw, &placed); err != nil || placed.TmpfsMB < 1 {
+		return 0
+	}
+	return placed.TmpfsMB
+}
+
+// mountScratch mounts this generation's scratch tmpfs and returns its host path.
+// A size of 0 mounts nothing. Pages are not charged to the jail's memoryuse cap.
+// size= is the cap, and nosuid is set again on the nullfs lines.
+func (a *Agent) mountScratch(id string, gen, sizeMB int) (string, error) {
+	if sizeMB < 1 {
+		return "", nil
+	}
+	if err := os.MkdirAll(scratchRoot, 0o700); err != nil {
+		return "", err
+	}
+	dir := scratchDir(id, gen)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return "", err
+	}
+	if _, err := run("mount", "-t", "tmpfs", "-o", fmt.Sprintf("size=%dm,mode=1777,nosuid", sizeMB), "tmpfs", dir); err != nil {
+		_ = os.Remove(dir)
+		return "", err
+	}
+	return dir, nil
+}
+
+// scratchLines are the nullfs mounts of one scratch tmpfs over /tmp and /var/tmp.
+// fstab follows symlinks on the host, so a link or a file at either path is refused.
+// A template without /var/tmp gets /tmp only.
+func scratchLines(root, src string) (string, error) {
+	if src == "" {
+		return "", nil
+	}
+	var b strings.Builder
+	for _, rel := range []string{"tmp", "var/tmp"} {
+		ok, err := scratchTarget(root, rel)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			if rel == "tmp" {
+				return "", fmt.Errorf("runtime template has no /tmp directory")
+			}
+			continue
+		}
+		fmt.Fprintf(&b, "%s\t%s/%s\tnullfs\trw,nosuid\t0\t0\n", src, root, rel)
+	}
+	return b.String(), nil
+}
+
+func scratchTarget(root, rel string) (bool, error) {
+	fi, err := os.Lstat(filepath.Join(root, rel))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return false, fmt.Errorf("scratch can't be mounted at /%s: the runtime template has a symlink or a file there", rel)
+	}
+	return true, nil
+}
+
+// releaseScratch unmounts a scratch tmpfs. A mount a dying jail still holds is retried later.
+func (a *Agent) releaseScratch(dir string) {
+	if dir == "" {
+		return
+	}
+	if err := unmountScratch(dir); err != nil {
+		for _, have := range a.state.Scratch {
+			if have == dir {
+				return
+			}
+		}
+		a.state.Scratch = append(a.state.Scratch, dir)
+	}
+}
+
+func (a *Agent) collectScratch() {
+	var left []string
+	for _, dir := range a.state.Scratch {
+		if err := unmountScratch(dir); err != nil {
+			left = append(left, dir)
+		}
+	}
+	a.state.Scratch = left
+}
+
+func unmountScratch(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if _, err := run("umount", dir); err != nil {
+		msg := err.Error()
+		if strings.Contains(msg, "not a file system") || strings.Contains(msg, "not currently mounted") {
+			_ = os.Remove(dir)
+			return nil
+		}
+		return err
+	}
+	return os.Remove(dir)
 }
 
 func (a *Agent) destroyCell(id string) error {

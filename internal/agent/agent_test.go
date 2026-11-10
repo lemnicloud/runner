@@ -376,6 +376,49 @@ func TestRctlRules(t *testing.T) {
 	}
 }
 
+func TestScratchLines(t *testing.T) {
+	root := t.TempDir()
+	if scratchMB(json.RawMessage(`{"memory_mb":256}`)) != 0 {
+		t.Fatal("a cell without tmpfs_mb should get no scratch mount")
+	}
+	if scratchMB(json.RawMessage(`{"tmpfs_mb":64}`)) != 64 {
+		t.Fatal("tmpfs_mb was not read")
+	}
+	if lines, err := scratchLines(root, ""); err != nil || lines != "" {
+		t.Fatalf("no source = %q, %v", lines, err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := scratchLines(root, "/var/run/angel-tmp/c1-g2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "/var/run/angel-tmp/c1-g2\t" + filepath.Join(root, "tmp") + "\tnullfs\trw,nosuid\t0\t0\n"
+	if lines != want {
+		t.Fatalf("lines = %q, want %q", lines, want)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "var", "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lines, err = scratchLines(root, "/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(lines, filepath.Join(root, "tmp")+"\t") || !strings.Contains(lines, filepath.Join(root, "var/tmp")+"\t") {
+		t.Fatalf("lines = %q", lines)
+	}
+	if err := os.Remove(filepath.Join(root, "tmp")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("var", filepath.Join(root, "tmp")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scratchLines(root, "/src"); err == nil {
+		t.Fatal("a symlink at /tmp was accepted")
+	}
+}
+
 func TestVolumeStorageType(t *testing.T) {
 	for _, c := range []struct {
 		s3, public bool
