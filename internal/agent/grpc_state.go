@@ -134,6 +134,7 @@ func releaseFromProto(rel *runnerv1.Release) (api.Release, error) {
 		GitStore: rel.GetGitStoreServiceId(), WatchRefs: append([]string(nil), rel.GetWatchRefs()...),
 		BuildCacheGeneration: rel.GetBuildCacheGeneration(),
 		Compiled:             rel.GetCompiled(), TargetBinary: rel.GetTargetBinary(),
+		ReuseCommit: rel.GetReuseCommit(), ReuseTree: rel.GetReuseTree(),
 	}, nil
 }
 

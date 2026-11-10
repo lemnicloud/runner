@@ -188,6 +188,25 @@ func (a *Agent) runCheckout(ctx context.Context, snap *api.WatchResponse, rel ap
 	a.checkoutSlots <- struct{}{}
 	checkoutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkoutTimeout)
 	sha, refs, err := a.prepareRelease(checkoutCtx, rel)
+	treeHere := false
+	if rel.ReuseTree != "" {
+		treeHere = zfsExists(a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ReuseTree))
+	}
+	if err == nil && reuseCheckout(sha, rel, treeHere) {
+		if a.destroyReleaseDataset(rel) {
+			cancel()
+			<-a.checkoutSlots
+			a.mu.Lock()
+			a.endBuild(rel.ID)
+			delete(a.cacheWaited, rel.ID)
+			a.done[rel.ID] = true
+			a.mu.Unlock()
+			a.log.Info("reusing the existing build", "service", rel.ServiceID, "commit", sha)
+			a.report(ctx, "/internal/releases/"+rel.ID+"/status", refs.apply(api.ReleaseStatus{Status: "ready", CommitSHA: sha, DatasetGone: true}))
+			return
+		}
+		a.log.Error("the new checkout could not be removed, so it will be built", "release", rel.ID)
+	}
 	if err == nil && rel.Compiled && rel.BuildScript == "" {
 		mount, merr := zfsMountpoint(a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID))
 		if merr != nil {
@@ -231,6 +250,13 @@ func (a *Agent) runCheckout(ctx context.Context, snap *api.WatchResponse, rel ap
 type refCheck struct {
 	checked bool
 	missing []string
+}
+
+// reuseCheckout reports whether this checkout should be discarded. The running
+// tree has to be named, the fetched commit has to be that commit, and the tree
+// has to still be on this runner. A failed destroy falls through and builds.
+func reuseCheckout(sha string, rel api.Release, treeExists bool) bool {
+	return rel.ReuseCommit != "" && rel.ReuseTree != "" && sha == rel.ReuseCommit && treeExists
 }
 
 func (r refCheck) apply(s api.ReleaseStatus) api.ReleaseStatus {
