@@ -14,6 +14,8 @@ func (a *Agent) runGRPCShell(ctx context.Context, open *runnerv1.OpenShell) {
 	if open == nil || open.GetRequestId() == "" {
 		return
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	client := a.dataClient()
 	if client == nil {
 		return
@@ -96,40 +98,70 @@ func (a *Agent) bridgeGRPCShell(open *runnerv1.OpenShell, stream runnerv1.Runner
 	}
 	defer ptmx.Close()
 	defer cmd.Process.Kill()
-	go cmd.Wait()
 	a.log.Info("shell open", "cell", open.GetCellId())
 	defer a.log.Info("shell closed", "cell", open.GetCellId())
 
+	bridgeShellProcess(cmd, ptmx, stream)
+}
+
+// bridgeShellProcess ends when either side disconnects. Drain output before sending
+// the exit event so the console receives the shell's final bytes before it closes.
+func bridgeShellProcess(cmd *exec.Cmd, ptmx *os.File, stream runnerv1.Runner_ShellClient) {
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	outputDone := make(chan error, 1)
 	go func() {
 		buf := make([]byte, 32*1024)
 		for {
 			n, err := ptmx.Read(buf)
 			if n > 0 {
 				chunk := append([]byte(nil), buf[:n]...)
-				if stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_Stdout{Stdout: &runnerv1.ShellStdout{Data: chunk}}}) != nil {
+				if err := stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_Stdout{Stdout: &runnerv1.ShellStdout{Data: chunk}}}); err != nil {
+					outputDone <- err
 					return
 				}
 			}
 			if err != nil {
+				outputDone <- nil
 				return
 			}
 		}
 	}()
-	for {
-		msg, err := stream.Recv()
+	inputDone := make(chan struct{})
+	go func() {
+		defer close(inputDone)
+		for {
+			msg, err := stream.Recv()
+			if err != nil {
+				return
+			}
+			switch {
+			case msg.GetStdin() != nil:
+				if _, err := ptmx.Write(msg.GetStdin().GetData()); err != nil {
+					return
+				}
+			case msg.GetResize() != nil:
+				cols, rows := msg.GetResize().GetCols(), msg.GetResize().GetRows()
+				if cols >= 1 && cols <= 500 && rows >= 1 && rows <= 500 {
+					_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+				}
+			}
+		}
+	}()
+	select {
+	case <-inputDone:
+		return
+	case <-stream.Context().Done():
+		return
+	case err := <-outputDone:
 		if err != nil {
 			return
 		}
-		switch {
-		case msg.GetStdin() != nil:
-			if _, err := ptmx.Write(msg.GetStdin().GetData()); err != nil {
-				return
-			}
-		case msg.GetResize() != nil:
-			cols, rows := msg.GetResize().GetCols(), msg.GetResize().GetRows()
-			if cols >= 1 && cols <= 500 && rows >= 1 && rows <= 500 {
-				_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
-			}
-		}
+	}
+	select {
+	case <-waited:
+		_ = stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_Exit{Exit: &runnerv1.ShellExit{Code: int32(cmd.ProcessState.ExitCode())}}})
+	case <-inputDone:
+	case <-stream.Context().Done():
 	}
 }
