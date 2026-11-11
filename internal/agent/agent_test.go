@@ -429,3 +429,54 @@ func TestVolumeStorageType(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountEnvPath(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"default", nil, "/usr/local/bin:/usr/bin:/bin"},
+		{"runtime override", map[string]string{"PATH": "/opt/python/bin:/usr/local/bin:/usr/bin:/bin"}, "/opt/python/bin:/usr/local/bin:/usr/bin:/bin"},
+		{"explicit empty", map[string]string{"PATH": ""}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := accountEnv(tc.env, "svc", "/home/svc")["PATH"]; got != tc.want {
+				t.Fatalf("PATH = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Runtime executables outside the default path must resolve in all jailed processes.
+func TestRuntimePathCommandLookup(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "runtime-python"), []byte("#!/bin/sh\nprintf runtime-path-ok\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runtimeEnv := map[string]string{"PATH": bin + ":/usr/local/bin:/usr/bin:/bin"}
+	serviceScript := envScript(accountEnv(runtimeEnv, "svc", "/home/svc"))
+	envPath := filepath.Join(t.TempDir(), "env")
+	if err := os.WriteFile(envPath, []byte(serviceScript), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	for name, script := range map[string]string{
+		"service": serviceScript,
+		"build":   envScript(buildProcessEnv("", nil, runtimeEnv, "svc", "/home/svc")),
+		"console": shellEnvScript(envPath, "svc", "/home/svc"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			envFile, err := inputPipe(script)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer envFile.Close()
+			cmd := exec.Command("/bin/sh", "-c", jailEnvPrelude+"exec runtime-python")
+			cmd.Env = jailExecEnv
+			cmd.ExtraFiles = []*os.File{envFile}
+			if out, err := cmd.CombinedOutput(); err != nil || string(out) != "runtime-path-ok" {
+				t.Fatalf("runtime command output = %q, error = %v", out, err)
+			}
+		})
+	}
+}

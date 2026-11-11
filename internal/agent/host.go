@@ -71,7 +71,8 @@ const jailEnvPrelude = `eval "$(/bin/cat <&3)"; exec 3<&-; `
 
 var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// accountEnv is a service's environment, with the service account's variables winning.
+// accountEnv is a service's environment, with the service account's identity variables
+// winning. PATH comes from the runtime when supplied, or uses the default search path.
 // user is the login of UID 1000. home is that account's directory, /home/svc unless the
 // template says otherwise.
 func accountEnv(env map[string]string, user, home string) map[string]string {
@@ -85,8 +86,11 @@ func accountEnv(env map[string]string, user, home string) map[string]string {
 	for k, v := range env {
 		merged[k] = v
 	}
-	for k, v := range map[string]string{"HOME": home, "USER": user, "LOGNAME": user, "SHELL": "/bin/sh", "PATH": "/usr/local/bin:/usr/bin:/bin"} {
+	for k, v := range map[string]string{"HOME": home, "USER": user, "LOGNAME": user, "SHELL": "/bin/sh"} {
 		merged[k] = v
+	}
+	if _, ok := merged["PATH"]; !ok {
+		merged["PATH"] = "/usr/local/bin:/usr/bin:/bin"
 	}
 	return merged
 }
