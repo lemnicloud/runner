@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -53,7 +55,7 @@ func (a *Agent) reconcileVolumeCopy(ctx context.Context, v api.Volume, ds string
 
 // reportVolume reports a volume's status when it changed. The caller holds a.mu.
 func (a *Agent) reportVolume(ctx context.Context, id string, status api.VolumeStatus) {
-	if prev, ok := a.reportedVolumes[id]; !ok || prev != status {
+	if prev, ok := a.reportedVolumes[id]; !ok || !reflect.DeepEqual(prev, status) {
 		a.reportedVolumes[id] = status
 		a.report(ctx, "/internal/volumes/"+id+"/status", status)
 	}
@@ -98,6 +100,23 @@ func (a *Agent) startVolumeCopy(ctx context.Context, v api.Volume, ds string) {
 // copyVolumeData fills a volume with another volume's files, replacing anything a copy cut short
 // left behind.
 func (a *Agent) copyVolumeData(ctx context.Context, v api.Volume, ds string) error {
+	if v.RestoreSnapshot != "" {
+		if !snapshotIDPattern.MatchString(v.RestoreSnapshot) {
+			return errors.New("invalid snapshot id")
+		}
+		// Keep the source snapshot and destination dataset alive throughout the independent copy.
+		// Snapshot locks do not block writes to the live source volume.
+		sourceLock := a.volumeFileLock("snapshot:" + v.RestoreSnapshot)
+		if err := sourceLock.lock(ctx, false); err != nil {
+			return err
+		}
+		defer sourceLock.unlock(false)
+		destinationLock := a.volumeFileLock(v.ID)
+		if err := destinationLock.lock(ctx, true); err != nil {
+			return err
+		}
+		defer destinationLock.unlock(true)
+	}
 	src := a.volumeDataset(v.NamespaceID, v.CopyFrom)
 	if !zfsExists(src) {
 		return errCopySourceMissing
@@ -107,6 +126,16 @@ func (a *Agent) copyVolumeData(ctx context.Context, v api.Volume, ds string) err
 		return err
 	}
 	defer srcRoot.Close()
+	copyRoot := srcRoot
+	if v.RestoreSnapshot != "" {
+		// The id is backend-generated, and the mounted root was verified above.
+		snapshotName := "angelcloud-" + v.RestoreSnapshot
+		copyRoot, err = openMountedDataset(filepath.Join(srcRoot.Name(), ".zfs", "snapshot", snapshotName), src+"@"+snapshotName)
+		if err != nil {
+			return err
+		}
+		defer copyRoot.Close()
+	}
 	dstRoot, err := a.openVolumeRoot(ds)
 	if err != nil {
 		return err
@@ -115,7 +144,7 @@ func (a *Agent) copyVolumeData(ctx context.Context, v api.Volume, ds string) err
 	if err := clearDir(ctx, dstRoot); err != nil {
 		return err
 	}
-	return copyVolumeTree(ctx, srcRoot, dstRoot)
+	return copyVolumeTree(ctx, copyRoot, dstRoot)
 }
 
 func volumeCopyMessage(err error) string {
@@ -150,7 +179,7 @@ func copyVolumeTree(ctx context.Context, src, dst *os.File) error {
 	for {
 		names, err := src.Readdirnames(256)
 		for _, name := range names {
-			if strings.HasPrefix(name, "._angelcloud") {
+			if reservedVolumeName(name) {
 				continue
 			}
 			if err := copyVolumeEntry(ctx, src, dst, name); err != nil {

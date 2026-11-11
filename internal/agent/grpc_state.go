@@ -67,7 +67,7 @@ func snapshotFromProto(s *runnerv1.Snapshot, runnerID string) (*api.WatchRespons
 		out.Volumes = append(out.Volumes, api.Volume{
 			ID: v.GetId(), NamespaceID: v.GetNamespaceId(), SizeMB: int(v.GetSizeMb()),
 			ServiceID: v.GetServiceId(), DesiredState: v.GetDesiredState(), S3: v.GetS3(), Public: v.GetPublic(),
-			CopyFrom: v.GetCopyFromVolumeId(),
+			CopyFrom: v.GetCopyFromVolumeId(), RestoreSnapshot: v.GetRestoreSnapshotId(), Snapshots: volumeSnapshotsFromProto(v.GetSnapshots()),
 		})
 	}
 	for _, q := range s.GetQuotas() {
@@ -271,4 +271,12 @@ func (a *snapAssembly) add(p *runnerv1.SnapshotPart) (*runnerv1.Snapshot, error)
 
 func (a *snapAssembly) reset() {
 	*a = snapAssembly{}
+}
+
+func volumeSnapshotsFromProto(snapshots []*runnerv1.VolumeSnapshot) []api.VolumeSnapshot {
+	var out []api.VolumeSnapshot
+	for _, s := range snapshots {
+		out = append(out, api.VolumeSnapshot{ID: s.GetId(), DesiredState: s.GetDesiredState(), Status: s.GetStatus()})
+	}
+	return out
 }

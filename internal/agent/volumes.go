@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -25,12 +26,38 @@ func (a *Agent) volumeDataset(namespaceID, volumeID string) string {
 // reconcileVolumes creates, resizes and destroys this runner's volume datasets. Only a volume
 // the backend marks deleted is ever destroyed: one missing from the snapshot is left alone.
 func (a *Agent) reconcileVolumes(ctx context.Context, snap *api.WatchResponse) {
+	quotaErrors := a.reconcileVolumeQuotas(ctx, snap.Volumes)
 	for _, v := range snap.Volumes {
 		lock := a.volumeFileLock(v.ID)
 		if !lock.tryLock() {
 			continue
 		}
-		a.reconcileVolume(ctx, v)
+		if quotaErrors[v.NamespaceID] != nil && v.DesiredState != "deleted" {
+			status := api.VolumeStatus{Status: "failed", Error: "The namespace storage budget could not be applied. The runner will retry."}
+			// Deletion remains available to reclaim space even if setting the quota failed.
+			cleanup := v
+			cleanup.Snapshots = nil
+			for _, snapshot := range v.Snapshots {
+				if snapshot.DesiredState == "deleted" {
+					cleanup.Snapshots = append(cleanup.Snapshots, snapshot)
+				}
+			}
+			ds := a.volumeDataset(v.NamespaceID, v.ID)
+			if zfsExists(ds) {
+				status.Snapshots = a.reconcileVolumeSnapshots(ctx, cleanup, ds)
+				if space, err := zfsSpace(ds, 0, "used,usedbydataset,usedbysnapshots"); err == nil {
+					status.UsedBytes = space[ds]["used"]
+					status.LiveUsedBytes = space[ds]["usedbydataset"]
+					status.SnapshotUsedBytes = space[ds]["usedbysnapshots"]
+				} else {
+					lock.unlock(true)
+					continue
+				}
+			}
+			a.reportVolume(ctx, v.ID, status)
+		} else {
+			a.reconcileVolume(ctx, v)
+		}
 		lock.unlock(true)
 	}
 }
@@ -38,6 +65,9 @@ func (a *Agent) reconcileVolumes(ctx context.Context, snap *api.WatchResponse) {
 func (a *Agent) reconcileVolume(ctx context.Context, v api.Volume) {
 	ds := a.volumeDataset(v.NamespaceID, v.ID)
 	if v.DesiredState == "deleted" {
+		if len(v.Snapshots) > 0 {
+			return
+		} // Never destroy snapshots implicitly.
 		if zfsExists(ds) {
 			if _, err := run("zfs", "destroy", "-r", ds); err != nil {
 				a.log.Error("destroying volume", "volume", v.ID, "error", err)
@@ -68,9 +98,14 @@ func (a *Agent) reconcileVolume(ctx context.Context, v api.Volume) {
 		status = api.VolumeStatus{Status: "failed", Error: "The volume couldn't be prepared. If this keeps happening, contact your administrator."}
 	}
 	if status.Status == "ready" {
-		if used, err := run("zfs", "get", "-Hp", "-o", "value", "used", ds); err == nil {
-			status.UsedBytes, _ = strconv.ParseInt(strings.TrimSpace(used), 10, 64)
-		}
+		status.Snapshots = a.reconcileVolumeSnapshots(ctx, v, ds)
+		if space, err := zfsSpace(ds, 0, "used,usedbydataset,usedbysnapshots"); err == nil {
+			status.UsedBytes = space[ds]["used"]
+			status.LiveUsedBytes = space[ds]["usedbydataset"]
+			status.SnapshotUsedBytes = space[ds]["usedbysnapshots"]
+		} else {
+			return
+		} // Do not replace known usage with zero on a failed measurement.
 	}
 	if status.Status == "ready" {
 		if root, err := a.openVolumeRoot(ds); err == nil {
@@ -79,7 +114,7 @@ func (a *Agent) reconcileVolume(ctx context.Context, v api.Volume) {
 			root.Close()
 		}
 	}
-	if prev, ok := a.reportedVolumes[v.ID]; !ok || prev != status {
+	if prev, ok := a.reportedVolumes[v.ID]; !ok || !reflect.DeepEqual(prev, status) {
 		a.reportedVolumes[v.ID] = status
 		a.report(ctx, "/internal/volumes/"+v.ID+"/status", status)
 	}

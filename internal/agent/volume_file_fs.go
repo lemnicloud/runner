@@ -95,8 +95,8 @@ func cleanFilePath(p string) (string, error) {
 		if s == ".." {
 			return "", failFile(400, "Parent traversal isn't allowed.")
 		}
-		if strings.HasPrefix(s, "._angelcloud") {
-			return "", failFile(400, "This name is reserved for file transfers.")
+		if reservedVolumeName(s) {
+			return "", failFile(400, "This name is reserved for volume storage.")
 		}
 	}
 	return path.Clean(p), nil
@@ -274,7 +274,7 @@ func (f *volumeFS) list(ctx context.Context, req api.FileRequest) (api.FileRespo
 		}
 		batch, e := d.ReadDir(256)
 		for _, entry := range batch {
-			if strings.HasPrefix(entry.Name(), "._angelcloud") {
+			if reservedVolumeName(entry.Name()) {
 				continue
 			}
 			s, err := statAt(d, entry.Name())
@@ -671,7 +671,7 @@ func (f *volumeFS) copyAt(ctx context.Context, src *os.File, n string, dst *os.F
 		for {
 			names, e := source.Readdirnames(128)
 			for _, name := range names {
-				if strings.HasPrefix(name, "._angelcloud") {
+				if reservedVolumeName(name) {
 					continue
 				}
 				if err := f.copyAt(ctx, source, name, dest, name); err != nil {
@@ -784,4 +784,8 @@ func (f *volumeFS) mutate(ctx context.Context, req api.FileRequest) error {
 		return publish(ctx, to, tmp, to, target, req.Replace)
 	}
 	return fmt.Errorf("unsupported operation")
+}
+
+func reservedVolumeName(name string) bool {
+	return name == ".zfs" || strings.HasPrefix(name, "._angelcloud")
 }

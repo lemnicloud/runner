@@ -153,6 +153,7 @@ func (a *Agent) grpcSession(ctx context.Context) error {
 			runnerv1.Capability_CAPABILITY_SHELL,
 			runnerv1.Capability_CAPABILITY_GIT_PROBE,
 			runnerv1.Capability_CAPABILITY_VOLUME_COPY,
+			runnerv1.Capability_CAPABILITY_VOLUME_SNAPSHOTS,
 		},
 	}}}); err != nil {
 		return err

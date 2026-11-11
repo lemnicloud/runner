@@ -171,6 +171,8 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	rx := &family{"angelcloud_cell_network_receive_bytes_total", "counter", "Bytes the cell received, by interface (platform or private).", nil}
 	tx := &family{"angelcloud_cell_network_transmit_bytes_total", "counter", "Bytes the cell sent, by interface (platform or private).", nil}
 	used := &family{"angelcloud_volume_used_bytes", "gauge", "Space the volume uses (zfs used), by how it is reached.", nil}
+	snapshotUsed := &family{"angelcloud_volume_snapshot_used_bytes", "gauge", "Additional allocated space retained by all volume snapshots (zfs usedbysnapshots).", nil}
+	liveUsed := &family{"angelcloud_volume_live_used_bytes", "gauge", "Space attributed to the live volume dataset (zfs usedbydataset).", nil}
 	quota := &family{"angelcloud_volume_quota_bytes", "gauge", "The volume's size (zfs refquota), by how it is reached.", nil}
 	logQueueEntries := &family{"angelcloud_log_queue_entries", "gauge", "Service log entries waiting for delivery to VictoriaLogs.", nil}
 	logQueueBytes := &family{"angelcloud_log_queue_bytes", "gauge", "Bytes of service logs waiting for delivery to VictoriaLogs.", nil}
@@ -242,13 +244,19 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	if len(t.volumes) > 0 {
-		space, err := zfsSpace(a.cfg.ZFSPrefix+"/volumes", 2, "used,refquota")
+		space, err := zfsSpace(a.cfg.ZFSPrefix+"/volumes", 2, "used,refquota,usedbysnapshots,usedbydataset")
 		if err != nil {
 			a.log.Warn("metrics: reading volume space", "error", err)
 		}
 		for _, v := range t.volumes {
 			if s, ok := space[v.dataset]; ok {
 				used.add(v.labels, s["used"])
+				if n, ok := s["usedbysnapshots"]; ok {
+					snapshotUsed.add(v.labels, n)
+				}
+				if n, ok := s["usedbydataset"]; ok {
+					liveUsed.add(v.labels, n)
+				}
 				quota.add(v.labels, s["refquota"])
 			}
 		}
@@ -272,7 +280,7 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	for _, f := range []*family{cpu, mem, read, write, repoUsed, repoQuota, rx, tx, used, quota, logQueueEntries, logQueueBytes, logDropped, logTruncated, logDeliveryErrors} {
+	for _, f := range []*family{cpu, mem, read, write, repoUsed, repoQuota, rx, tx, used, snapshotUsed, liveUsed, quota, logQueueEntries, logQueueBytes, logDropped, logTruncated, logDeliveryErrors} {
 		f.write(w)
 	}
 }

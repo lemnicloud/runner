@@ -265,7 +265,7 @@ func sortedEntries(dir *os.File) ([]listEntry, error) {
 	out := make([]listEntry, 0, len(all))
 	for _, e := range all {
 		name := e.Name()
-		if strings.HasPrefix(name, "._angelcloud") {
+		if reservedVolumeName(name) {
 			continue
 		}
 		t := e.Type()
@@ -314,7 +314,7 @@ func (f *volumeFS) prefixDir(prefix string) (*os.File, string, error) {
 		return cur, "", err
 	}
 	for _, name := range strings.Split(rel, "/") {
-		if name == "" || name == "." || name == ".." || strings.HasPrefix(name, "._angelcloud") {
+		if name == "" || name == "." || name == ".." || reservedVolumeName(name) {
 			cur.Close()
 			return nil, "", nil
 		}
