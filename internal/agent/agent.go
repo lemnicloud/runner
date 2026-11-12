@@ -36,7 +36,8 @@ type Agent struct {
 	// Last status sent per volume, so unchanged volumes aren't reported every pass.
 	fileLocks       sync.Map // volume id → *volumeRWLock
 	mountpoints     sync.Map // volume dataset → last known mountpoint, checked on each open
-	uploadLocks     sync.Map
+	uploadLocksMu   sync.Mutex
+	uploadLocks     map[string]*multipartLock
 	reportedVolumes map[string]api.VolumeStatus
 	// Checkouts and builds running in this process: release → service.
 	building map[string]string

@@ -33,14 +33,10 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 	switch offer.Request.Op {
 	case "list", "stat", "read", "list-parts", "list-uploads":
 		mode = lockShared
-	case "part", "part-copy", "upload", "complete":
+	case "part", "part-copy", "upload", "complete", "abort", "copy":
 		// These stream or assemble bytes into a staging file without the lock, then take it
 		// only to publish.
 		mode = lockNone
-	case "copy":
-		if offer.Request.DestinationVolume != "" && offer.Request.DestinationVolume != offer.Volume {
-			mode = lockNone
-		}
 	}
 	fs, release, err := a.prepareVolume(ctx, offer, mode)
 	if err != nil {
@@ -61,15 +57,15 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 	case "multipart-create":
 		return fs.createMultipart(req.Path)
 	case "part":
-		return a.withUploadLock(req.UploadID, func() (api.FileResponse, error) {
+		return a.withUploadLock(ctx, offer.Volume, req, func() (api.FileResponse, error) {
 			return fs.writePart(ctx, req, upload)
 		})
 	case "part-copy":
-		return a.withUploadLock(req.UploadID, func() (api.FileResponse, error) {
+		return a.withUploadLock(ctx, offer.Volume, req, func() (api.FileResponse, error) {
 			return fs.copyPart(ctx, a, offer.Namespace, req)
 		})
 	case "complete":
-		return a.withUploadLock(req.UploadID, func() (api.FileResponse, error) {
+		return a.withUploadLock(ctx, offer.Volume, req, func() (api.FileResponse, error) {
 			staged, err := fs.assembleMultipart(ctx, req)
 			if err != nil {
 				return api.FileResponse{}, err
@@ -89,7 +85,7 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 			return api.FileResponse{Status: 200, ETag: staged.etag}, nil
 		})
 	case "abort":
-		return a.withUploadLock(req.UploadID, func() (api.FileResponse, error) {
+		return a.withUploadLock(ctx, offer.Volume, req, func() (api.FileResponse, error) {
 			return fileResult(fs.abortMultipart(req.UploadID)), nil
 		})
 	case "list-parts":
@@ -143,9 +139,9 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 	case "copy":
 		if req.DestinationVolume != "" && req.DestinationVolume != offer.Volume {
 			err = a.copyFrom(ctx, fs, offer)
-			break
+		} else {
+			err = a.copyWithin(ctx, fs, offer)
 		}
-		err = fs.mutate(ctx, req)
 	default:
 		err = fs.mutate(ctx, req)
 	}
@@ -198,15 +194,4 @@ func (a *Agent) prepareVolume(ctx context.Context, offer api.FileOffer, mode vol
 	fs := &volumeFS{root: root, uid: svcUID}
 	var once sync.Once
 	return fs, func() { once.Do(func() { fs.root.Close(); releaseLock() }) }, nil
-}
-
-func (a *Agent) withUploadLock(id string, fn func() (api.FileResponse, error)) (api.FileResponse, error) {
-	if id == "" {
-		return api.FileResponse{}, failFile(400, "Missing upload.")
-	}
-	v, _ := a.uploadLocks.LoadOrStore(id, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
-	mu.Lock()
-	defer mu.Unlock()
-	return fn()
 }

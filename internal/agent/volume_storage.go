@@ -420,7 +420,9 @@ func (f *volumeFS) uploadDir(id string) (*os.File, string, error) {
 		dir.Close()
 		return nil, "", err
 	}
-	b, err := io.ReadAll(os.NewFile(uintptr(fd), "key"))
+	keyFile := os.NewFile(uintptr(fd), "key")
+	defer keyFile.Close()
+	b, err := io.ReadAll(keyFile)
 	if err != nil {
 		dir.Close()
 		return nil, "", err
