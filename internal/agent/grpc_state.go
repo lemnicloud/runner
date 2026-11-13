@@ -125,7 +125,7 @@ func releaseFromProto(rel *runnerv1.Release) (api.Release, error) {
 	return api.Release{
 		ID: rel.GetId(), ServiceID: rel.GetServiceId(), ServiceName: rel.GetServiceName(),
 		NamespaceID: rel.GetNamespaceId(), LogAccountID: int(rel.GetLogAccountId()),
-		RepoURL: rel.GetRepoUrl(), Ref: rel.GetRef(), SourceFilename: rel.GetSourceFilename(),
+		RepoURL: rel.GetRepoUrl(), Ref: rel.GetRef(), Commit: rel.GetCommit(), SourceFilename: rel.GetSourceFilename(),
 		SourceCode: rel.GetSourceCode(), Status: status, KeepPaths: append([]string(nil), rel.GetKeepPaths()...),
 		BuildScript: rel.GetBuildScript(), RootDir: rel.GetRootDir(), RuntimeVersion: rel.GetRuntimeVersionId(),
 		BuildEnv: copyStrings(rel.GetBuildEnv()), BuildResources: append(json.RawMessage(nil), rel.GetBuildResourcesJson()...),

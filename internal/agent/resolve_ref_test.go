@@ -2,11 +2,14 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
 
 	"angelcloud/backend/api"
+	runnerv1 "angelcloud/backend/api/runner/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func gitIn(t *testing.T, dir string, args ...string) string {
@@ -72,5 +75,59 @@ func TestResolvePinnedCommit(t *testing.T) {
 	}
 	if msg := checkoutMessage(err); !strings.Contains(msg, "Commit abababababab isn't in the repository") {
 		t.Errorf("message %q", msg)
+	}
+}
+
+// A webhook release arrives over gRPC with its SHA in both ref and commit.
+// An existing store does not contain the push yet, and the branch may already
+// have moved again by the time the runner handles it.
+func TestWebhookReleaseFetchesUncachedCommitOverGRPC(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	src := t.TempDir()
+	gitIn(t, src, "init", "--quiet", "--initial-branch=main")
+	gitIn(t, src, "commit", "--quiet", "--allow-empty", "-m", "cached")
+	cached := gitIn(t, src, "rev-parse", "HEAD")
+	gitIn(t, src, "commit", "--quiet", "--allow-empty", "-m", "pushed")
+	pushed := gitIn(t, src, "rev-parse", "HEAD")
+	gitIn(t, src, "commit", "--quiet", "--allow-empty", "-m", "later push")
+
+	for _, shallow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shallow=%t", shallow), func(t *testing.T) {
+			store := t.TempDir()
+			gitIn(t, store, "init", "--quiet", "--bare")
+			args := []string{"fetch", "--quiet"}
+			if shallow {
+				args = append(args, "--depth", "1")
+			}
+			gitIn(t, store, append(args, src, cached)...)
+			git := func(args ...string) (string, error) {
+				out, err := exec.Command("git", append([]string{"--git-dir", store}, args...)...).CombinedOutput()
+				return string(out), err
+			}
+			if _, err := git("cat-file", "-e", pushed+"^{commit}"); err == nil {
+				t.Fatal("the pushed commit is already cached")
+			}
+			wire, err := proto.Marshal(&runnerv1.Release{
+				Id: "webhook-release", RepoUrl: src, Ref: pushed, Commit: pushed,
+				Status: runnerv1.ReleaseState_RELEASE_STATE_QUEUED,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var received runnerv1.Release
+			if err := proto.Unmarshal(wire, &received); err != nil {
+				t.Fatal(err)
+			}
+			rel, err := releaseFromProto(&received)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := resolveRef(git, rel, shallow)
+			if err != nil || got != pushed {
+				t.Fatalf("webhook checkout: got %q, %v; want exact pushed commit %s", got, err, pushed)
+			}
+		})
 	}
 }
