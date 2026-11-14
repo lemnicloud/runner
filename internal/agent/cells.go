@@ -21,7 +21,7 @@ import (
 // jail. The directory is root-owned and searchable by svc. Its files are root-only, except
 // the env file, which svc alone can read: the workload loads it after dropping privileges.
 // It also contains the runner-owned syslog socket exposed as /var/run/log in the jail.
-func privateDir(id string) string           { return "/var/run/angel/" + id }
+func privateDir(id string) string { return "/var/run/angel/" + id }
 
 // scratchRoot is the parent of per-generation scratch tmpfs mounts. It is not the
 // /var/run/angel tmpfs, which holds secrets. mode 0700 so only root can walk to a cell's scratch.
@@ -356,7 +356,7 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 	}
 
 	up, down := netBandwidth(cell.PlacedResources)
-	if err := platformLink(snap.Runner.JailSubnet, lc.Index, name, cell.Port, up, down, a.cfg.IPv6); err != nil {
+	if err := platformLink(snap.Runner.JailSubnet, lc.Index, name, cell.Port, up, down, a.cfg.IPv6, cell.AdditionalPorts...); err != nil {
 		return err
 	}
 	if cell.Network != nil {
@@ -440,7 +440,7 @@ func rctlRules(raw json.RawMessage) []string {
 // anchor sends that traffic through the jail's dummynet pipes. Private networks are a
 // different interface and aren't capped. With ipv6, the link also gets the jail's /127
 // (see ipv6.go), and the anchor lets its IPv6 traffic out through the same pipes.
-func platformLink(subnet string, index int, jail string, port, upMbit, downMbit int, ipv6 bool) error {
+func platformLink(subnet string, index int, jail string, port, upMbit, downMbit int, ipv6 bool, additionalPorts ...int) error {
 	ep := epair(index)
 	hostIP, jailIP := addresses(subnet, index)
 	host6 := ""
@@ -479,7 +479,7 @@ func platformLink(subnet string, index int, jail string, port, upMbit, downMbit 
 		}
 		upPipe, downPipe = pipesFor(index)
 	}
-	if _, err := runInput(anchorRules(ep, hostIP, jailIP, port, upPipe, downPipe, ipv6), "pfctl", "-a", "angel/"+jail, "-f", "-"); err != nil {
+	if _, err := runInput(anchorRules(ep, hostIP, jailIP, port, upPipe, downPipe, ipv6, additionalPorts...), "pfctl", "-a", "angel/"+jail, "-f", "-"); err != nil {
 		if upPipe > 0 {
 			deletePipes(index)
 		}

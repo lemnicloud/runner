@@ -49,7 +49,7 @@ func pipeConfig(pipe, mbit int) []string {
 // the load balancer's connection to its port is (down, up). With ipv6, the cell's IPv6
 // connections go through the same pipes, so one cap covers both families. The load
 // balancer reaches cells over IPv4 only.
-func anchorRules(ep, hostIP, jailIP string, port, upPipe, downPipe int, ipv6 bool) string {
+func anchorRules(ep, hostIP, jailIP string, port, upPipe, downPipe int, ipv6 bool, additionalPorts ...int) string {
 	families := []string{"inet"}
 	if ipv6 {
 		families = append(families, "inet6")
@@ -62,7 +62,10 @@ func anchorRules(ep, hostIP, jailIP string, port, upPipe, downPipe int, ipv6 boo
 		}
 		rules += in + "\n"
 	}
-	if port > 0 {
+	for _, port := range append([]int{port}, additionalPorts...) {
+		if port < 1 || port > 65535 {
+			continue
+		}
 		out := fmt.Sprintf("pass out quick on %sa inet proto tcp from %s to %s port %d", ep, hostIP, jailIP, port)
 		if upPipe > 0 {
 			out += fmt.Sprintf(" dnpipe (%d, %d)", downPipe, upPipe)
