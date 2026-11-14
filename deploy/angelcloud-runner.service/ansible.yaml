@@ -424,6 +424,16 @@
 
     # --- Firewall ---
     # Translation rules must come before filter rules: this block goes right before "# filtering".
+    - name: pf IPv6 source address
+      ansible.builtin.lineinfile:
+        path: "{{ acr_pf_conf }}"
+        regexp: '^ext_ip6\s*='
+        line: 'ext_ip6 = "{{ acr_ipv6_address }}"'
+        insertbefore: BOF
+        validate: /sbin/pfctl -nf %s
+      when: acr_ipv6 | bool
+      register: acr_pf_ipv6_address
+
     - name: pf NAT for cells
       ansible.builtin.blockinfile:
         path: "{{ acr_pf_conf }}"
@@ -432,7 +442,7 @@
         block: |
           nat on $ext_if inet from 100.96.0.0/11 to any -> ($ext_if)
           {% if acr_ipv6 | bool %}
-          nat on $ext_if inet6 from {{ acr_cells6 }} to any -> {{ acr_ipv6_address }}
+          nat on $ext_if inet6 from {{ acr_cells6 }} to any -> $ext_ip6
           {% endif %}
         validate: /sbin/pfctl -nf %s
       register: acr_pf_nat
@@ -555,7 +565,7 @@
           resets tables defined in it (podman's <cni-nat>), so pick a moment and run
           `pfctl -f {{ acr_pf_conf }}`, then restart podman containers if their egress breaks.
           Cells can't reach the internet or DNS until then.
-      when: acr_pf_nat.changed or acr_pf_cells.changed
+      when: acr_pf_ipv6_address.changed or acr_pf_nat.changed or acr_pf_cells.changed
 
   handlers:
     - name: Restart devfs
