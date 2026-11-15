@@ -25,6 +25,8 @@ func rpcMethod(m rv.ServiceRPCMethod) string {
 		return "describe"
 	case rv.ServiceRPCMethod_SERVICE_RPC_INSPECT:
 		return "inspect"
+	case rv.ServiceRPCMethod_SERVICE_RPC_TABLE_READ:
+		return "read"
 	case rv.ServiceRPCMethod_SERVICE_RPC_READ:
 		return "read"
 	case rv.ServiceRPCMethod_SERVICE_RPC_INVOKE:
@@ -129,20 +131,54 @@ func (a *Agent) runServiceRPC(parent context.Context, req *rv.ServiceRPCRequest)
 		send(&rv.ServiceRPCResponse{Descriptor_: d.Proto(), Done: true, CellGeneration: uint64(gen)})
 		return
 	}
+	loadTable := func(key string, q api.RPCTableQuery) (*api.RPCTableRead, error) {
+		return readRPCTable(ctx, factory, d, key, q)
+	}
+	if req.Method == rv.ServiceRPCMethod_SERVICE_RPC_TABLE_READ {
+		if req.DescriptorHash != d.Hash() {
+			fail("stale_descriptor")
+			return
+		}
+		result, err := loadTable(req.Table, api.RPCTableQueryFromProto(req.TableQuery))
+		if err != nil {
+			fail("invalid_table")
+			return
+		}
+		send(&rv.ServiceRPCResponse{TableRead: result.Proto(), Done: true})
+		return
+	}
 	values := api.RPCValuesFromProto(req.Values)
+	invocation := api.RPCContextFromProto(req.Context)
 	if req.Method == rv.ServiceRPCMethod_SERVICE_RPC_INVOKE || req.Method == rv.ServiceRPCMethod_SERVICE_RPC_READ {
 		op := d.Operations[req.Operation]
 		if op == nil || req.DescriptorHash != d.Hash() {
 			fail("stale_descriptor")
 			return
 		}
-		if req.Method == rv.ServiceRPCMethod_SERVICE_RPC_READ && !op.Read {
+		if req.Method == rv.ServiceRPCMethod_SERVICE_RPC_READ && (op.TableOnly || !op.Read) {
 			fail("read_unsupported")
 			return
 		}
-		if req.Method == rv.ServiceRPCMethod_SERVICE_RPC_INVOKE && op.ValidateValues(values) != nil {
-			fail("validation_failed")
-			return
+		if req.Method == rv.ServiceRPCMethod_SERVICE_RPC_INVOKE {
+			if _, err := d.ContextAction(req.Operation, invocation); err != nil {
+				fail("invalid_context")
+				return
+			}
+			var row *api.RPCTableRow
+			if invocation != nil && invocation.RowKey != "" {
+				rows, err := loadTable(invocation.Table, api.RPCTableQuery{RowKey: invocation.RowKey})
+				if err != nil {
+					fail("stale_row")
+					return
+				}
+				if len(rows.Rows) == 1 {
+					row = rows.Rows[0]
+				}
+			}
+			if _, err := d.ResolveValues(req.Operation, invocation, values, row); err != nil {
+				fail("invalid_context")
+				return
+			}
 		}
 	}
 	if req.Method == rv.ServiceRPCMethod_SERVICE_RPC_INVOKE {
@@ -158,8 +194,16 @@ func (a *Agent) runServiceRPC(parent context.Context, req *rv.ServiceRPCRequest)
 			fail("operation_unavailable")
 			return
 		}
+		if invocation != nil && (inspection.Tables[invocation.Table] == nil || !inspection.Tables[invocation.Table].Available) {
+			fail("operation_unavailable")
+			return
+		}
 	}
-	body, _ := json.Marshal(map[string]any{"protocol": 1, "operation": req.Operation, "request_id": req.RequestId, "values": values})
+	payload := map[string]any{"protocol": 1, "operation": req.Operation, "request_id": req.RequestId, "values": values}
+	if invocation != nil {
+		payload["context"] = invocation
+	}
+	body, _ := json.Marshal(payload)
 	if req.Method == rv.ServiceRPCMethod_SERVICE_RPC_INVOKE {
 		marker := filepath.Join(privateDir(req.CellId), "rpc-"+req.RequestId)
 		f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
@@ -188,7 +232,13 @@ func (a *Agent) runServiceRPC(parent context.Context, req *rv.ServiceRPCRequest)
 				return
 			}
 			for k := range v.Operations {
-				if d.Operations[k] == nil {
+				if d.Operations[k] == nil || v.Operations[k] == nil || len(v.Operations[k].Reason) > 2000 {
+					fail("invalid_inspection")
+					return
+				}
+			}
+			for k, a := range v.Tables {
+				if d.Tables[k] == nil || a == nil || len(a.Reason) > 2000 {
 					fail("invalid_inspection")
 					return
 				}
@@ -316,4 +366,25 @@ func readRPCEvents(cmd *exec.Cmd, emit func(*rv.RPCEvent)) (*rv.RPCEvent, error)
 		return nil, err
 	}
 	return final, nil
+}
+
+func readRPCTable(ctx context.Context, factory func(context.Context, string, []byte) (*exec.Cmd, func(), error), d *api.RPCDescriptor, key string, q api.RPCTableQuery) (*api.RPCTableRead, error) {
+	if d.Tables[key] == nil || q.Validate() != nil {
+		return nil, errors.New("invalid table request")
+	}
+	body, _ := json.Marshal(map[string]any{"protocol": 1, "table": key, "query": q})
+	cmd, cleanup, err := factory(ctx, "read", body)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	data, err := rpcOutput(cmd, api.RPCMaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	var result api.RPCTableRead
+	if api.DecodeRPC(data, &result) != nil || result.Validate(d.Tables[key], q) != nil {
+		return nil, errors.New("invalid table response")
+	}
+	return &result, nil
 }
