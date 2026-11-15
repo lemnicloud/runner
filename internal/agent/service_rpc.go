@@ -204,7 +204,7 @@ func (a *Agent) runServiceRPC(parent context.Context, req *rv.ServiceRPCRequest)
 		op := d.Operations[req.Operation]
 		for k, x := range v.Values {
 			f := op.Fields[k]
-			if f == nil || f.Type == "password" {
+			if f == nil || f.IsPassword() {
 				fail("invalid_read")
 				return
 			}
@@ -216,7 +216,7 @@ func (a *Agent) runServiceRPC(parent context.Context, req *rv.ServiceRPCRequest)
 		}
 		out := &rv.RPCRead{Protocol: 1, Values: api.RPCValuesToProto(v.Values), SecretsSet: map[string]bool{}}
 		for k, x := range v.Fields {
-			if f := op.Fields[k]; f == nil || f.Type != "password" {
+			if f := op.Fields[k]; f == nil || !f.IsPassword() {
 				fail("invalid_read")
 				return
 			}
