@@ -5,12 +5,14 @@ import (
 	"errors"
 	"net"
 	"os"
-	"strings"
 )
 
 // Config is the runner's bootstrap file: only what it needs before it can reach the backend.
 // Everything else comes from the backend's watch feed.
 type Config struct {
+	StorageEndpoint string `json:"storage_endpoint,omitempty"`
+	StorageCert     string `json:"storage_cert,omitempty"`
+	StorageKey      string `json:"storage_key,omitempty"`
 	BackendURL      string `json:"backend_url"`
 	Name            string `json:"name"`
 	JoinToken       string `json:"join_token"` // only used for the first registration
@@ -37,8 +39,8 @@ type Config struct {
 	GRPCTarget     string `json:"grpc_target,omitempty"`
 	GRPCCAFile     string `json:"grpc_ca_file,omitempty"`
 	GRPCServerName string `json:"grpc_server_name,omitempty"`
-	// GRPCPlaintext is allowed only when GRPCTarget is a loopback address.
-	GRPCPlaintext bool `json:"grpc_plaintext,omitempty"`
+	// GRPCPlaintext defaults to true. Explicit false selects verified TLS.
+	GRPCPlaintext bool `json:"grpc_plaintext"`
 	// BuildCache mounts one cache per service family into build jails. Off leaves
 	// checkouts and builds as they are.
 	BuildCache bool `json:"build_cache"`
@@ -50,6 +52,7 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, err
 	}
 	c := &Config{
+		GRPCPlaintext:   true,
 		CredentialsFile: "/var/db/angelcloud/runner.cred",
 		StateFile:       "/var/db/angelcloud/runner.state",
 		ZFSPrefix:       "zroot/angelcloud",
@@ -74,22 +77,11 @@ func (c *Config) validateGRPC() error {
 	if c.GRPCTarget == "" {
 		return errors.New("grpc_target is required")
 	}
-	host, _, err := net.SplitHostPort(c.GRPCTarget)
+	_, _, err := net.SplitHostPort(c.GRPCTarget)
 	if err != nil {
 		return errors.New("grpc_target must be host:port")
 	}
-	if c.GRPCPlaintext && !loopbackHost(host) {
-		return errors.New("grpc_plaintext is only allowed for a loopback grpc_target")
-	}
 	return nil
-}
-
-func loopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
 
 // credentials are what registration returns; the secret is never shown again.

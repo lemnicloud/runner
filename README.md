@@ -39,11 +39,11 @@ The policy cannot be replaced while loaded. Use a maintenance window for each ru
 | `metrics_listen` | (off) | Address of the Prometheus exporter, for example `127.0.0.1:9101`. Serves `GET /metrics` (see below) |
 | `grpc_target` | | Required `host:port` of the backend runner gRPC service. Control, file transfer, and shells use gRPC |
 | `grpc_ca_file`, `grpc_server_name` | system pool, target host | PEM CA bundle and optional TLS server name |
-| `grpc_plaintext` | false | Allowed only when `grpc_target` is a loopback address |
+| `grpc_plaintext` | true | Defaults to plaintext; set false to enable verified TLS |
 
 Cell environment files always live on the `/var/run/angel` tmpfs: they hold secrets.
 
-The backend listens for runner gRPC on `127.0.0.1:7443` with no extra flags. Set `--grpcListen` to move it, or pass an empty value to turn it off. Plaintext is only allowed on a loopback listen address. Any other address needs `--grpcCert` and `--grpcKey`. The runner does not call the backend over HTTP. Log ingest and Prometheus stay on their own ports.
+The backend listens for runner gRPC on `127.0.0.1:7443` with no extra flags. Set `--grpcListen` to move it, or pass an empty value to turn it off. TLS is optional on the backend: provide both `--grpcCert` and `--grpcKey` to enable it. No transport flag is needed for plaintext, including over WireGuard. Set `grpc_plaintext: false` to enable verified TLS. The runner does not call the backend over HTTP. Log ingest and Prometheus stay on their own ports.
 
 ### 1. Kernel and sysctls
 
@@ -131,7 +131,8 @@ Reloading `/etc/pf.conf` (`pfctl -f /etc/pf.conf`) is safe at any time: the per-
 block all                       # instead of "pass all"
 pass out quick on $ext_if       # host egress, and cell egress after NAT (cells reach the internet, the resolver forwards)
 pass quick on angelnet          # traffic between cells inside a network
-pass in on $ext_if proto tcp to port { 80, 443 }   # only on hosts that also run Caddy
+pass in on $ext_if proto tcp to port { 80, 443 }   # only on hosts that also run kproxy
+pass in on $ext_if proto udp to port 443         # HTTP/3 on kproxy hosts
 ```
 
 plus whatever the host itself needs (SSH, the backend, and across hosts WireGuard on UDP 51820 from peer runners, VXLAN on UDP 4789 only on `wg0`). This variant hasn't been tested on the dev VM yet.
@@ -208,3 +209,18 @@ sudo ANGEL_KMODHOST=1 ANGEL_KMODHOST_ROOT=/path/to/throwaway-runtime-clone \
 ```
 
 Use `GOARCH=arm64` on an arm64 runner. The test removes every jail it creates.
+
+### Direct S3 listener
+
+Set `acr_storage_endpoint` in the host's `host.yaml`, for example
+`10.67.67.1:7444`. It must bind the runner's registered private address; empty
+(the default) disables it. The listener registers `runners.grpc_endpoint` and
+its process instance with the backend. It stays unavailable until ordinary
+volume state and an acknowledged, leased authorization snapshot are applied.
+Only authenticated kproxy requests reach storage, with SigV4 verified locally.
+
+Plain HTTP gRPC is the default on the private/WireGuard network. Optional
+`https://IP:port` requires `acr_storage_cert` and `acr_storage_key` with a valid
+IP SAN and a chain trusted by kproxy. Do not expose the port publicly. No PF
+reload is required where the VPN interface already permits private traffic.
+The playbook installs a prebuilt binary; build elsewhere.

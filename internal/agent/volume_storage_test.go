@@ -76,3 +76,25 @@ func TestVolumeStorageParentsHiddenMD5RangeAndParts(t *testing.T) {
 		t.Fatal("multipart staging remains", err)
 	}
 }
+
+func TestStoredETagInvalidatedByExternalEdit(t *testing.T) {
+	f, dir := fileFixture(t)
+	mustFile(t, f.write(context.Background(), "object", strings.NewReader("first"), true, ""))
+	original, err := f.fileETag("object")
+	mustFile(t, err)
+	expected := md5.Sum([]byte("first"))
+	if original != hex.EncodeToString(expected[:]) {
+		t.Fatal("newly published MD5 not preserved")
+	}
+	info, err := os.Stat(dir + "/object")
+	mustFile(t, err)
+	// An app can overwrite data and preserve the old mtime. ctime must still fence
+	// the stored MD5 proof, without reading the whole object to hash it.
+	mustFile(t, os.WriteFile(dir+"/object", []byte("other"), 0644))
+	mustFile(t, os.Chtimes(dir+"/object", info.ModTime(), info.ModTime()))
+	changed, err := f.fileETag("object")
+	mustFile(t, err)
+	if changed == original {
+		t.Fatal("external edit retained stale MD5")
+	}
+}

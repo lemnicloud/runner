@@ -78,19 +78,17 @@ func (f *volumeFS) fileETag(p string) (string, error) {
 		return "", err
 	}
 	defer file.Close()
-	return openFileETag(file)
+	return f.etagForOpen(p, file)
 }
 
 // openFileETag is the ETag of an open file, so it matches the bytes read from that file.
 func openFileETag(file *os.File) (string, error) {
-	if v, err := getUserAttr(file, "angel_md5"); err == nil && v != "" {
-		return v, nil
-	}
-	info, err := file.Stat()
+	fingerprint, err := etagFileFingerprint(file)
 	if err != nil {
 		return "", err
 	}
-	return etagFromStat(info.Size(), info.ModTime()), nil
+	sum := sha256.Sum256([]byte(fingerprint))
+	return hex.EncodeToString(sum[:16]), nil
 }
 
 func etagFromStat(size int64, modified time.Time) string {

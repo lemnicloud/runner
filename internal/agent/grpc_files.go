@@ -200,8 +200,8 @@ func (a *Agent) grpcDownload(ctx context.Context, offer api.FileOffer, op *runne
 		fail(err)
 		return
 	}
+	etag, _ := fs.etagForOpen(offer.Request.Path, file)
 	release()
-	etag, _ := openFileETag(file)
 	client := a.dataClient()
 	if client == nil {
 		return

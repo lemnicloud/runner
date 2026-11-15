@@ -22,8 +22,9 @@ const (
 )
 
 type Agent struct {
-	cfg *Config
-	log *slog.Logger
+	storage *storageServer
+	cfg     *Config
+	log     *slog.Logger
 	// The credentials registration returned.
 	creds credentials
 

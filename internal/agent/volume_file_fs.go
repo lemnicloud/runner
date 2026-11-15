@@ -555,12 +555,16 @@ func (s *stagedFile) publish(replace bool) error {
 		if e := unix.Linkat(int(s.stage.Fd()), s.tmp, int(s.dir.Fd()), s.name, 0); e != nil {
 			return e
 		}
-		return nil // discard unlinks the staging name
+		_ = unix.Unlinkat(int(s.stage.Fd()), s.tmp, 0)
+		s.settled = true
+		saveETagProof(s.dir, s.name, s.etag)
+		return nil
 	}
 	if e := unix.Renameat(int(s.stage.Fd()), s.tmp, int(s.dir.Fd()), s.name); e != nil {
 		return e
 	}
 	s.settled = true
+	saveETagProof(s.dir, s.name, s.etag)
 	return nil
 }
 
@@ -639,7 +643,11 @@ func removeAt(ctx context.Context, d *os.File, n string) error {
 	if s.Mode&unix.S_IFMT != unix.S_IFREG && s.Mode&unix.S_IFMT != unix.S_IFLNK {
 		return failFile(400, "Special files cannot be deleted.")
 	}
-	return unix.Unlinkat(int(d.Fd()), n, 0)
+	if err := unix.Unlinkat(int(d.Fd()), n, 0); err != nil {
+		return err
+	}
+	removeETagProof(d, n)
+	return nil
 }
 func (f *volumeFS) copyAt(ctx context.Context, src *os.File, n string, dst *os.File, target string) error {
 	if e := ctx.Err(); e != nil {

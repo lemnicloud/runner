@@ -25,10 +25,19 @@ func (a *Agent) lockVolume(ctx context.Context, id string) (func(), error) {
 	if err := lock.lock(ctx, true); err != nil {
 		return nil, err
 	}
+	if check, ok := ctx.Value(storagePublicationKey{}).(func() error); ok {
+		if err := check(); err != nil {
+			lock.unlock(true)
+			return nil, err
+		}
+	}
 	return func() { lock.unlock(true) }, nil
 }
 
 func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.Reader) (api.FileResponse, error) {
+	return a.executeWithVolume(ctx, offer, upload, a.prepareVolume)
+}
+func (a *Agent) executeWithVolume(ctx context.Context, offer api.FileOffer, upload io.Reader, prepare func(context.Context, api.FileOffer, volumeLock) (*volumeFS, func(), error)) (api.FileResponse, error) {
 	mode := lockExclusive
 	switch offer.Request.Op {
 	case "list", "stat", "read", "list-parts", "list-uploads":
@@ -38,7 +47,7 @@ func (a *Agent) executeFile(ctx context.Context, offer api.FileOffer, upload io.
 		// only to publish.
 		mode = lockNone
 	}
-	fs, release, err := a.prepareVolume(ctx, offer, mode)
+	fs, release, err := prepare(ctx, offer, mode)
 	if err != nil {
 		return api.FileResponse{}, err
 	}

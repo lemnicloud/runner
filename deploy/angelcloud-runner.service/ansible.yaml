@@ -20,11 +20,14 @@
     acr_ipv6_address: ""                               # the host's stable global IPv6 address, which cells' IPv6 is NATed to
     acr_zfs_arc_max: ""                                # bytes; set to cap the ARC (cells' memory caps can add up to all of RAM, or more)
     acr_metrics_listen: 127.0.0.1:9101                 # Prometheus exporter (GET /metrics); "" turns it off
-    # This host runs the backend on loopback, so the runner uses plaintext gRPC
-    # there. A runner on another machine needs a non-loopback --grpcListen and a
-    # certificate, and must not set grpc_plaintext.
+    # Plaintext is the default, including for private/WireGuard targets.
+    # Set acr_grpc_plaintext to false when the backend listener uses TLS.
     acr_grpc_target: 127.0.0.1:7443
     acr_grpc_plaintext: true
+    # Inbound direct S3 RPC, bound to acr_private_address. Empty keeps it disabled.
+    acr_storage_endpoint: ""
+    acr_storage_cert: ""
+    acr_storage_key: ""
     acr_dist_site: https://download.freebsd.org/releases
     acr_kmod_version: "5"
     acr_kmod_dir: "{{ acr_root }}/data/kmod"
@@ -493,7 +496,7 @@
       ansible.builtin.copy:
         dest: "{{ acr_conf }}/runner.json"
         mode: "0600"
-        content: "{{ acr_config | to_nice_json }}\n"
+        content: "{{ (acr_config | combine({'grpc_plaintext': false} if not (acr_grpc_plaintext | bool) else {})) | to_nice_json }}\n"
       vars:
         acr_config:
           backend_url: "{{ acr_backend_url }}"
@@ -509,7 +512,9 @@
           jail_conf_dir: "{{ acr_root }}/jails"
           metrics_listen: "{{ acr_metrics_listen }}"
           grpc_target: "{{ acr_grpc_target }}"
-          grpc_plaintext: true
+          storage_endpoint: "{{ acr_storage_endpoint }}"
+          storage_cert: "{{ acr_storage_cert }}"
+          storage_key: "{{ acr_storage_key }}"
       notify: Restart angelcloud_runner
 
     - name: Install rc script
@@ -562,9 +567,8 @@
       ansible.builtin.debug:
         msg: >-
           {{ acr_pf_conf }} changed and passed pfctl -n. It isn't loaded yet: reloading also
-          resets tables defined in it (podman's <cni-nat>), so pick a moment and run
-          `pfctl -f {{ acr_pf_conf }}`, then restart podman containers if their egress breaks.
-          Cells can't reach the internet or DNS until then.
+          resets tables defined in it. Run `pfctl -f {{ acr_pf_conf }}` when ready.
+          The running firewall stays unchanged until you load it.
       when: acr_pf_ipv6_address.changed or acr_pf_nat.changed or acr_pf_cells.changed
 
   handlers:

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,9 +26,26 @@ func TestGRPCConfig(t *testing.T) {
 	if _, err := LoadConfig(path); err == nil {
 		t.Fatal("a runner without grpc_target was accepted")
 	}
+	write(`{"backend_url":"http://127.0.0.1:3000","name":"vm1","grpc_target":"10.67.67.1:7443"}`)
+	if cfg, err := LoadConfig(path); err != nil || !cfg.GRPCPlaintext {
+		t.Fatal("omitted transport must default to plaintext", err)
+	}
+	write(`{"backend_url":"http://127.0.0.1:3000","name":"vm1","grpc_target":"10.67.67.1:7443","grpc_plaintext":false}`)
+	if cfg, err := LoadConfig(path); err != nil || cfg.GRPCPlaintext {
+		t.Fatal("explicit TLS selection was lost", err)
+	} else {
+		body, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(string(body))
+		if reloaded, err := LoadConfig(path); err != nil || reloaded.GRPCPlaintext {
+			t.Fatal("TLS selection was lost on configuration round trip", err)
+		}
+	}
 	write(`{"backend_url":"http://127.0.0.1:3000","name":"vm1","grpc_target":"10.0.0.8:443","grpc_plaintext":true}`)
-	if _, err := LoadConfig(path); err == nil {
-		t.Fatal("plaintext to a public host was accepted")
+	if cfg, err := LoadConfig(path); err != nil || !cfg.GRPCPlaintext {
+		t.Fatal("explicit plaintext to a private host was rejected", err)
 	}
 	write(`{"backend_url":"http://127.0.0.1:3000","name":"vm1","grpc_target":"backend.example"}`)
 	if _, err := LoadConfig(path); err == nil {

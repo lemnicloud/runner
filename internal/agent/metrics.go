@@ -280,6 +280,29 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	if a.storage != nil {
+		receive := &family{"angelcloud_s3_receive_bytes_total", "counter", "S3 object payload bytes received from clients by volumes.", nil}
+		transmit := &family{"angelcloud_s3_transmit_bytes_total", "counter", "S3 object payload bytes transmitted from volumes to clients.", nil}
+		a.storage.counters.Range(func(_, v any) bool {
+			c := v.(*storageCounters)
+			name := c.name
+			if policy := a.storage.latest.Load(); policy != nil {
+				for _, bucket := range policy.state.Buckets {
+					if bucket.Id == c.volume {
+						name = bucket.Name
+						break
+					}
+				}
+			}
+			labels := labelSet("namespace_id", c.namespace, "volume_id", c.volume, "volume", name)
+			receive.add(labels, int64(c.receive.Load()))
+			transmit.add(labels, int64(c.transmit.Load()))
+			return true
+		})
+		receive.write(w)
+		transmit.write(w)
+	}
+
 	for _, f := range []*family{cpu, mem, read, write, repoUsed, repoQuota, rx, tx, used, snapshotUsed, liveUsed, quota, logQueueEntries, logQueueBytes, logDropped, logTruncated, logDeliveryErrors} {
 		f.write(w)
 	}

@@ -34,6 +34,14 @@ func (a *Agent) runGRPC(ctx context.Context) error {
 	if err := a.ensureRegisteredGRPC(ctx); err != nil {
 		return err
 	}
+	if a.cfg.StorageEndpoint != "" {
+		if err := a.ensureToken(ctx); err != nil {
+			return err
+		}
+		if err := a.startStorage(ctx); err != nil {
+			return err
+		}
+	}
 	go a.resyncLoop(ctx)
 	return a.grpcLoop(ctx)
 }
@@ -170,6 +178,9 @@ func (a *Agent) grpcSession(ctx context.Context) error {
 		return status.Error(codes.FailedPrecondition, "backend does not offer desired state")
 	}
 	a.generation.Store(welcome.GetGeneration())
+	if a.storage != nil {
+		go a.storage.watch(ctx, control)
+	}
 	interval := time.Duration(welcome.GetHeartbeatIntervalSeconds()) * time.Second
 	if interval <= 0 {
 		interval = heartbeatEvery
