@@ -155,7 +155,7 @@ func (a *Agent) runServiceRPC(parent context.Context, req *rv.ServiceRPCRequest)
 			fail("stale_descriptor")
 			return
 		}
-		if req.Method == rv.ServiceRPCMethod_SERVICE_RPC_READ && (op.TableOnly || !op.Read) {
+		if req.Method == rv.ServiceRPCMethod_SERVICE_RPC_READ && (op.Hidden || !op.Read) {
 			fail("read_unsupported")
 			return
 		}
