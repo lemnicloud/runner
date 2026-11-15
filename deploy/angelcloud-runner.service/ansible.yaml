@@ -41,17 +41,20 @@
   # example acr_ipv6 and acr_ipv6_address). A deploy replaces ansible.yaml but never host.yaml.
   tasks:
     - name: Check for host settings
+      tags: [application]
       ansible.builtin.stat:
         path: "{{ playbook_dir }}/host.yaml"
       register: acr_host_settings
 
     - name: Load host settings
+      tags: [application]
       ansible.builtin.include_vars:
         file: "{{ playbook_dir }}/host.yaml"
       when: acr_host_settings.stat.exists
 
     # --- Files ---
     - name: Create dirs
+      tags: [application]
       ansible.builtin.file:
         state: directory
         path: "{{ item.path }}"
@@ -66,22 +69,26 @@
         - { path: "{{ acr_log_dir }}", mode: "0755" }
 
     - name: Check binary
+      tags: [application]
       ansible.builtin.stat:
         path: "{{ acr_bin }}"
         checksum_algorithm: sha256
       register: acr_bin_stat
 
     - name: Stop until the binary is in place
+      tags: [application]
       ansible.builtin.fail:
         msg: "Copy angelcloud-runner (built for this host: GOOS=freebsd) to {{ acr_bin }}, then run this playbook again."
       when: not acr_bin_stat.stat.exists
 
     - name: Make binary executable
+      tags: [application]
       ansible.builtin.file:
         path: "{{ acr_bin }}"
         mode: "0755"
 
     - name: Record deployed binary
+      tags: [application]
       ansible.builtin.copy:
         dest: "{{ acr_bin }}.deployed"
         content: "{{ acr_bin_stat.stat.checksum }}\n"
@@ -474,11 +481,13 @@
 
     # --- Runner ---
     - name: Check registration
+      tags: [application]
       ansible.builtin.stat:
         path: "{{ acr_root }}/data/runner.cred"
       register: acr_cred
 
     - name: Read join token
+      tags: [application]
       ansible.builtin.slurp:
         src: "{{ acr_root }}/join-token"
       register: acr_join_token
@@ -486,6 +495,7 @@
       when: not acr_cred.stat.exists
 
     - name: Stop until there is a join token
+      tags: [application]
       ansible.builtin.fail:
         msg: >-
           Put the pool's join token in {{ acr_root }}/join-token (mode 0600) for the runner's
@@ -493,6 +503,7 @@
       when: not acr_cred.stat.exists and (acr_join_token.content is not defined)
 
     - name: Write runner config
+      tags: [application]
       ansible.builtin.copy:
         dest: "{{ acr_conf }}/runner.json"
         mode: "0600"
@@ -518,6 +529,7 @@
       notify: Restart angelcloud_runner
 
     - name: Install rc script
+      tags: [application]
       ansible.builtin.copy:
         dest: /usr/local/etc/rc.d/angelcloud_runner
         mode: "0755"
@@ -555,9 +567,11 @@
     # Restart for changed files now, before the start below: otherwise a first run starts the
     # service and then restarts it at the end, cutting off whatever it began in between.
     - name: Apply pending restarts
+      tags: [application]
       ansible.builtin.meta: flush_handlers
 
     - name: Enable and start angelcloud_runner
+      tags: [application]
       ansible.builtin.service:
         state: started
         name: angelcloud_runner

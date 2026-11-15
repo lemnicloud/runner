@@ -224,3 +224,8 @@ Plain HTTP gRPC is the default on the private/WireGuard network. Optional
 IP SAN and a chain trusted by kproxy. Do not expose the port publicly. No PF
 reload is required where the VPN interface already permits private traffic.
 The playbook installs a prebuilt binary; build elsewhere.
+
+For routine binary/configuration updates, run
+`ansible-playbook ansible.yaml --tags application`. This applies the prebuilt
+runner and host settings without running kernel-module builds, package installs,
+network setup or PF changes. Run the full playbook only for host provisioning.
