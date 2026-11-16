@@ -251,29 +251,12 @@ func (a *Agent) runServiceRPC(parent context.Context, req *rv.ServiceRPCRequest)
 			return
 		}
 		var v api.RPCRead
-		if api.DecodeRPC(data, &v) != nil || v.Protocol != 1 {
+		if api.DecodeRPC(data, &v) != nil || v.Validate(d.Operations[req.Operation]) != nil {
 			fail("invalid_read")
 			return
 		}
-		op := d.Operations[req.Operation]
-		for k, x := range v.Values {
-			f := op.Fields[k]
-			if f == nil || f.IsPassword() {
-				fail("invalid_read")
-				return
-			}
-			single := &api.RPCOperation{Fields: map[string]*api.RPCField{k: f}}
-			if single.ValidateValues(map[string]any{k: x}) != nil {
-				fail("invalid_read")
-				return
-			}
-		}
 		out := &rv.RPCRead{Protocol: 1, Values: api.RPCValuesToProto(v.Values), SecretsSet: map[string]bool{}}
 		for k, x := range v.Fields {
-			if f := op.Fields[k]; f == nil || !f.IsPassword() {
-				fail("invalid_read")
-				return
-			}
 			out.SecretsSet[k] = x.IsSet
 		}
 		send(&rv.ServiceRPCResponse{Read: out, Done: true})
