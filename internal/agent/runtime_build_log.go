@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const runtimeBuildStages = 13
@@ -30,9 +31,10 @@ func (p *runtimeBuildProgress) stage(title string, run func() error) error {
 	return nil
 }
 
-// Scripts can contain credentials or embedded configuration. Show the executable
-// and non-script arguments, but never echo a shell payload or its positional args.
-func runtimeCommandDisplay(name string, args []string) string {
+// Keep multiline shell source separate from the command summary so it is logged
+// once, with line numbers, rather than repeated in every completion/error line.
+// These details are emitted only for internal runtime template builds.
+func runtimeCommandDetails(name string, args []string) (display, script string) {
 	parts := []string{strconv.Quote(name)}
 	isShell := func(executable string) bool {
 		switch filepath.Base(executable) {
@@ -42,15 +44,33 @@ func runtimeCommandDisplay(name string, args []string) string {
 		return false
 	}
 	shell := isShell(name)
-	for _, arg := range args {
+	for i, arg := range args {
 		parts = append(parts, strconv.Quote(arg))
 		if shell && (arg == "-c" || arg == "-lc" || arg == "-ec" || arg == "-xc") {
-			parts = append(parts, "<script text omitted>")
+			parts = append(parts, "<script logged below>")
+			if i+1 < len(args) {
+				script = args[i+1]
+			}
 			break
 		}
 		if isShell(arg) {
 			shell = true
 		}
 	}
-	return strings.Join(parts, " ")
+	return strings.Join(parts, " "), script
+}
+
+const runtimeFailureOutputBytes = 4096
+
+// Keep a bounded UTF-8 excerpt for the final failure summary. Complete child
+// output is still streamed as it arrives, including output before this excerpt.
+func runtimeOutputTail(previous, chunk string) string {
+	tail := previous + chunk
+	if len(tail) > runtimeFailureOutputBytes {
+		tail = tail[len(tail)-runtimeFailureOutputBytes:]
+		for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+			tail = tail[1:]
+		}
+	}
+	return tail
 }

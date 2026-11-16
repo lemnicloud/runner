@@ -226,8 +226,8 @@ func (a *Agent) destroyRetiredRuntimes(ctx context.Context, snap *api.WatchRespo
 }
 
 func (a *Agent) buildTemplate(ctx context.Context, runnerID string, rv api.RuntimeVersion) (buildErr error) {
-	// Account 0 is the operator tenant. Never include file contents or shell
-	// script text in progress messages; child stdout/stderr remains streamed.
+	// Account 0 is the operator tenant. Runtime shell scripts and child output
+	// are visible in this internal build log; installed file contents are omitted.
 	meta := buildLogMeta{AllowZero: true, RuntimeID: rv.Runtime, RuntimeVersionID: rv.ID, RunnerID: runnerID}
 	emit := func(message string) { a.logs.writeText(meta, message) }
 	progress := runtimeBuildProgress{emit: emit}

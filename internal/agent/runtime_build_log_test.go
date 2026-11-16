@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"angelcloud/backend/api"
 )
@@ -53,33 +54,61 @@ func TestRuntimeBuildInvalidDefinitionLogsFailureWithoutHostCommands(t *testing.
 		t.Fatal("invalid definition started host work")
 	}
 }
-func TestRuntimeCommandFailureLogsExitWithoutScriptContents(t *testing.T) {
+func TestRuntimeCommandFailureIncludesScriptAndOutput(t *testing.T) {
 	l := testLogCapture()
 	l.configure("http://logs")
 	a := &Agent{logs: l}
 	meta := buildLogMeta{AllowZero: true, RuntimeVersionID: "rv", RunnerID: "runner", CommandLabel: "setup command 2/3"}
-	if e := a.runStream(meta, "/bin/sh", "-c", "TOKEN=do-not-log-this; exit 17"); e == nil {
-		t.Fatal("command succeeded unexpectedly")
+	err := a.runStream(meta, "/bin/sh", "-c", "echo preparing\necho 'missing entropy device' >&2\nexit 17")
+	if code, ok := commandExitCode(err); !ok || code != 17 {
+		t.Fatalf("lost exit status: %v", err)
+	}
+	for _, want := range []string{"preparing", "missing entropy device", "last command output"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in error: %v", want, err)
+		}
 	}
 	output := runtimeLogMessages(t, l)
-	for _, want := range []string{"setup command 2/3", "command START", "command FAILED after", "exit status 17", "<script text omitted>"} {
+	for _, want := range []string{"setup command 2/3", "command START", "command FAILED after", "exit status 17", "<script logged below>", "script [setup command 2/3] 0001 | echo preparing", "0002 | echo 'missing entropy device' >&2", "0003 | exit 17"} {
 		if !strings.Contains(output, want) {
 			t.Errorf("missing %q in %s", want, output)
 		}
 	}
-	if strings.Contains(output, "do-not-log-this") || strings.Contains(output, "TOKEN=") {
-		t.Fatal("script text leaked")
+	if strings.Count(output, "0003 | exit 17") != 1 {
+		t.Fatal("script source repeated in completion summary")
+	}
+}
+
+func TestRuntimeFailureOutputIsBounded(t *testing.T) {
+	l := testLogCapture()
+	l.configure("http://logs")
+	a := &Agent{logs: l}
+	padding := strings.Repeat("old output\n", 1000)
+	err := a.runStream(buildLogMeta{AllowZero: true, RuntimeVersionID: "rv"}, "/bin/sh", "-c", "printf '%s' \"$1\"; echo final-diagnostic >&2; exit 9", "sh", padding)
+	if err == nil || !strings.HasSuffix(err.Error(), "final-diagnostic") || len(err.Error()) > runtimeFailureOutputBytes+150 {
+		t.Fatalf("unexpected failure excerpt: %v", err)
+	}
+	if !strings.Contains(runtimeLogMessages(t, l), strings.TrimSpace(padding)) {
+		t.Fatal("full child output was not streamed")
+	}
+	tail := runtimeOutputTail("old", strings.Repeat("界", 2000)+"final")
+	if len(tail) > runtimeFailureOutputBytes || !utf8.ValidString(tail) || !strings.HasSuffix(tail, "final") {
+		t.Fatalf("invalid bounded UTF-8 tail: %q", tail)
 	}
 }
 func TestServiceCommandLogsStayUnchanged(t *testing.T) {
 	l := testLogCapture()
 	l.configure("http://logs")
 	a := &Agent{logs: l}
-	if e := a.runStream(buildLogMeta{AccountID: 4, ServiceID: "svc"}, "/bin/echo", "hello"); e != nil {
+	if e := a.runStream(buildLogMeta{AccountID: 4, ServiceID: "svc"}, "/bin/sh", "-c", "PRIVATE=not-for-logs; echo hello"); e != nil {
 		t.Fatal(e)
 	}
 	if output := runtimeLogMessages(t, l); output != "hello" {
 		t.Fatal(output)
+	}
+	err := a.runStream(buildLogMeta{AccountID: 4, ServiceID: "svc"}, "/bin/sh", "-c", "echo failure-detail >&2; exit 7")
+	if err == nil || strings.Contains(err.Error(), "failure-detail") {
+		t.Fatalf("service error behavior changed: %v", err)
 	}
 }
 func TestRuntimeFileLogsMetadataNotContents(t *testing.T) {

@@ -589,7 +589,7 @@ func (w *lineLog) flush() {
 }
 
 // runStream runs a host command and queues its output as it is written.
-// The returned error does not include that output.
+// Internal runtime-build errors include a bounded tail of that output.
 func (a *Agent) runStream(meta buildLogMeta, name string, args ...string) error {
 	return a.execLogged(meta, nil, name, args...)
 }
@@ -604,16 +604,29 @@ func (a *Agent) runCapture(meta buildLogMeta, name string, args ...string) (stri
 
 func (a *Agent) execLogged(meta buildLogMeta, keep *bytes.Buffer, name string, args ...string) error {
 	runtimeCommand := meta.AllowZero && meta.RuntimeVersionID != ""
-	display := runtimeCommandDisplay(name, args)
+	display, script := runtimeCommandDetails(name, args)
 	if meta.CommandLabel != "" {
 		display = meta.CommandLabel + ": " + display
 	}
 	started := time.Now()
 	if runtimeCommand && a != nil {
 		a.logs.writeText(meta, "command START: "+display)
+		if script != "" {
+			label := meta.CommandLabel
+			if label == "" {
+				label = "shell script"
+			}
+			for i, line := range strings.Split(script, "\n") {
+				a.logs.writeText(meta, fmt.Sprintf("script [%s] %04d | %s", label, i+1, line))
+			}
+		}
 	}
 	cmd := exec.Command(name, args...)
+	var outputTail string
 	out := &lineLog{emit: func(chunk string) {
+		if runtimeCommand {
+			outputTail = runtimeOutputTail(outputTail, chunk)
+		}
 		if keep != nil {
 			keep.WriteString(chunk)
 		}
@@ -625,6 +638,9 @@ func (a *Agent) execLogged(meta buildLogMeta, keep *bytes.Buffer, name string, a
 	err := cmd.Run()
 	out.flush()
 	result := commandError(name, err)
+	if result != nil && runtimeCommand && strings.TrimSpace(outputTail) != "" {
+		result = fmt.Errorf("%w; last command output (up to %d bytes):\n%s", result, runtimeFailureOutputBytes, strings.TrimSpace(outputTail))
+	}
 	if runtimeCommand && a != nil {
 		if result != nil {
 			a.logs.writeText(meta, fmt.Sprintf("command FAILED after %s: %s: %s", time.Since(started).Round(time.Millisecond), display, result))
