@@ -155,6 +155,10 @@ func (a *Agent) runServiceRPC(parent context.Context, req *rv.ServiceRPCRequest)
 			fail("stale_descriptor")
 			return
 		}
+		if op.Type == "message" {
+			fail("read_only_operation")
+			return
+		}
 		if req.Method == rv.ServiceRPCMethod_SERVICE_RPC_READ && (op.Hidden || !op.Read) {
 			fail("read_unsupported")
 			return
