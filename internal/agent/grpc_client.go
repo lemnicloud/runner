@@ -163,6 +163,7 @@ func (a *Agent) grpcSession(ctx context.Context) error {
 			runnerv1.Capability_CAPABILITY_VOLUME_COPY,
 			runnerv1.Capability_CAPABILITY_VOLUME_SNAPSHOTS,
 			runnerv1.Capability_CAPABILITY_VOLUME_BACKUPS,
+			runnerv1.Capability_CAPABILITY_VOLUME_BACKUPS_ZSTD,
 			runnerv1.Capability_CAPABILITY_SERVICE_RPC,
 			runnerv1.Capability_CAPABILITY_SERVICE_RPC_TABLES,
 			runnerv1.Capability_CAPABILITY_SERVICE_RPC_SERVICES,
