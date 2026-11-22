@@ -74,9 +74,19 @@ func TestVolumeSnapshotReconciliation(t *testing.T) {
 	_ = os.WriteFile(state, nil, 0600)
 	volume.Snapshots[0].DesiredState = "present"
 	volume.Snapshots[0].Status = "ready"
+	volume.Snapshots[0].Backup = &api.VolumeBackup{ID: id, ScheduleID: id}
 	result = a.reconcileVolumeSnapshots(context.Background(), volume, ds)
 	if result[0].Status != "failed" || strings.Count(calls(), "snapshot "+ds+"@") == 2 {
 		t.Fatalf("recreated missing capture: %+v %s", result, calls())
+	}
+	if result[0].Backup == nil || result[0].Backup.Status != "failed" {
+		t.Fatal("missing captured snapshot did not fail its backup")
+	}
+	a.backupWork.Store(id, &volumeBackupWork{})
+	volume.Snapshots[0].DesiredState = "deleted"
+	a.reconcileVolumeSnapshots(context.Background(), volume, ds)
+	if _, exists := a.backupWork.Load(id); exists {
+		t.Fatal("deleted snapshot retained backup worker state")
 	}
 }
 func TestVolumeSnapshotReadFailureNeverDestroys(t *testing.T) {
@@ -85,6 +95,10 @@ func TestVolumeSnapshotReadFailureNeverDestroys(t *testing.T) {
 	result := a.reconcileVolumeSnapshots(context.Background(), api.Volume{Snapshots: []api.VolumeSnapshot{{ID: "abcdefghijklmno", DesiredState: "deleted"}}}, "tank/ac/volumes/ns/v")
 	if result[0].Status != "failed" || strings.Contains(calls(), "destroy") {
 		t.Fatalf("unsafe deletion after measurement error: %+v %s", result, calls())
+	}
+	result = a.reconcileVolumeSnapshots(context.Background(), api.Volume{Snapshots: []api.VolumeSnapshot{{ID: "abcdefghijklmno", DesiredState: "present", Status: "ready", Backup: &api.VolumeBackup{ID: "abcdefghijklmno"}}}}, "tank/ac/volumes/ns/v")
+	if result[0].Backup != nil {
+		t.Fatal("transient measurement error permanently failed a backup")
 	}
 }
 func TestNamespaceVolumeBudgets(t *testing.T) {

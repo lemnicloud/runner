@@ -282,7 +282,7 @@ func (a *snapAssembly) reset() {
 func volumeSnapshotsFromProto(snapshots []*runnerv1.VolumeSnapshot) []api.VolumeSnapshot {
 	var out []api.VolumeSnapshot
 	for _, s := range snapshots {
-		out = append(out, api.VolumeSnapshot{ID: s.GetId(), DesiredState: s.GetDesiredState(), Status: s.GetStatus()})
+		out = append(out, api.VolumeSnapshot{ID: s.GetId(), DesiredState: s.GetDesiredState(), Status: s.GetStatus(), Backup: api.VolumeBackupFromProto(s.GetBackup())})
 	}
 	return out
 }

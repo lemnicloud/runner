@@ -79,6 +79,15 @@ func (a *Agent) reconcileVolumeSnapshots(ctx context.Context, v api.Volume, ds s
 				state.Error = "The snapshot could not be deleted. The runner will retry."
 			}
 		}
+		if err == nil && opErr != nil && !exists && snapshot.Status == "ready" && snapshot.Backup != nil {
+			state.Backup = &api.VolumeBackupStatus{Status: "failed"}
+		}
+		if opErr == nil && exists && snapshot.DesiredState == "present" {
+			state.Backup = a.volumeBackupStatus(ctx, v, snapshot, ds)
+		}
+		if snapshot.DesiredState == "deleted" && opErr == nil {
+			a.backupWork.Delete(snapshot.ID)
+		}
 		states = append(states, state)
 	}
 	return states

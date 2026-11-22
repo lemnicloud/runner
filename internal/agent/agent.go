@@ -22,9 +22,12 @@ const (
 )
 
 type Agent struct {
-	storage *storageServer
-	cfg     *Config
-	log     *slog.Logger
+	backupOnce  sync.Once
+	backupSlots chan struct{}
+	backupWork  sync.Map // backup id -> *volumeBackupWork
+	storage     *storageServer
+	cfg         *Config
+	log         *slog.Logger
 	// The credentials registration returned.
 	creds credentials
 
