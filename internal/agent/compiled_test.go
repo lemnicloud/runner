@@ -127,3 +127,22 @@ func TestBuildMessagePublish(t *testing.T) {
 		t.Fatalf("checkout message = %q", got)
 	}
 }
+
+func TestCompiledRejectsParentSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	checkout := filepath.Join(root, "checkout")
+	outside := filepath.Join(root, "outside")
+	os.MkdirAll(checkout, 0700)
+	os.MkdirAll(outside, 0700)
+	os.WriteFile(filepath.Join(outside, "secret"), []byte("host only"), 0600)
+	if err := os.Symlink(outside, filepath.Join(checkout, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(root, "published")
+	if _, err := stageCompiledTree(checkout, dest, "", "bin/secret", nil); err == nil {
+		t.Fatal("published a host file through a parent symlink")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "bin", "secret")); !os.IsNotExist(err) {
+		t.Fatal("outside file was published")
+	}
+}

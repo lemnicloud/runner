@@ -4,6 +4,13 @@ Agent on each FreeBSD host: builds runtimes (defined in the backend's `runtimes`
 
 Design docs live in the `docs` repository.
 
+Git repository traffic uses a temporary loopback CONNECT proxy for HTTPS and SSH
+(the latter uses FreeBSD's base `/usr/bin/nc`). Each connection resolves once,
+rejects nonpublic addresses, and connects to the checked IP. Private Git servers
+are therefore unsupported, including public names that resolve privately. Redirects
+receive the same checks. Captured cancellable host-command output is limited to 8 MiB; exceeding
+it cancels the command and its process group.
+
 ## Host setup
 
 An admin prepares each host once; after that the runner manages everything per cell. The files referenced here are in [`etc/`](etc). Requires FreeBSD 15 with ZFS.

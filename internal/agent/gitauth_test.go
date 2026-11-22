@@ -37,10 +37,10 @@ func bareRepo(t *testing.T) string {
 	return filepath.Join(root, "repo.git")
 }
 
-// fetch runs a checkout's fetch with the environment gitAuth gives rel.
+// fetch tests credentials against local fixtures; network policy is tested separately.
 func fetch(t *testing.T, a *Agent, rel api.Release) (string, error) {
 	t.Helper()
-	env, cleanup, err := a.gitAuth(rel)
+	env, cleanup, err := a.gitCredentialEnv(rel)
 	if err != nil {
 		t.Fatal(err)
 	}

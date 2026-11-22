@@ -126,7 +126,7 @@ func (a *Agent) publishCompiled(rel api.Release, checkout string) (int64, error)
 }
 
 // stageCompiledTree writes one regular file, and an empty directory for each volume
-// mount, into dest. checkout is left as it was. A symlink is not followed.
+// mount, into dest. Source paths cannot escape the checkout; final symlinks are refused.
 func stageCompiledTree(checkout, dest, rootDir, target string, keep []string) (int64, error) {
 	rel, shown, err := compiledRelative(rootDir, target)
 	if err != nil {
@@ -135,15 +135,24 @@ func stageCompiledTree(checkout, dest, rootDir, target string, keep []string) (i
 	if compiledOnVolume(rel, keep) {
 		return 0, &publishError{reason: "The binary path is on a volume, so the running service wouldn't see it."}
 	}
-	src := filepath.Join(checkout, filepath.FromSlash(rel))
-	if !insideDir(checkout, src) {
-		return 0, &publishError{reason: "The binary path is outside the working directory."}
-	}
-	info, err := os.Lstat(src)
+	root, err := os.OpenRoot(checkout)
 	if err != nil {
-		if os.IsNotExist(err) {
+		return 0, err
+	}
+	defer root.Close()
+	if info, err := root.Lstat(filepath.FromSlash(rel)); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return 0, &publishError{reason: fmt.Sprintf("The build didn't produce %s.", shown)}
+	}
+	in, err := root.OpenFile(filepath.FromSlash(rel), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if os.IsNotExist(err) || errors.Is(err, syscall.ELOOP) {
 			return 0, &publishError{reason: fmt.Sprintf("The build didn't produce %s.", shown)}
 		}
+		return 0, err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
 		return 0, err
 	}
 	if !info.Mode().IsRegular() {
@@ -158,7 +167,7 @@ func stageCompiledTree(checkout, dest, rootDir, target string, keep []string) (i
 			return 0, err
 		}
 	}
-	n, err := copyRegular(src, filepath.Join(dest, filepath.FromSlash(rel)), info.Mode().Perm())
+	n, err := copyRegular(in, filepath.Join(dest, filepath.FromSlash(rel)), info.Mode().Perm())
 	if err != nil {
 		return 0, err
 	}
@@ -247,12 +256,6 @@ func keepTop(p string) string {
 	return strings.Split(p, "/")[0]
 }
 
-func insideDir(root, file string) bool {
-	root = filepath.Clean(root)
-	file = filepath.Clean(file)
-	return file != root && strings.HasPrefix(file, root+string(os.PathSeparator))
-}
-
 func mkdirOwned(root, rel string) error {
 	cur := root
 	if err := os.MkdirAll(cur, 0o755); err != nil {
@@ -279,12 +282,7 @@ func mkdirOwned(root, rel string) error {
 	return nil
 }
 
-func copyRegular(src, dst string, mode os.FileMode) (int64, error) {
-	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return 0, err
-	}
-	defer in.Close()
+func copyRegular(in *os.File, dst string, mode os.FileMode) (int64, error) {
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return 0, err

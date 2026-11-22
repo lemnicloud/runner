@@ -44,6 +44,8 @@ func runContext(ctx context.Context, name string, args ...string) (string, error
 // runContextEnv is runContext with variables added to the runner's environment. They stay
 // off the command line, and out of the error.
 func runContextEnv(ctx context.Context, env []string, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
@@ -51,13 +53,40 @@ func runContextEnv(ctx context.Context, env []string, name string, args ...strin
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
-	var out bytes.Buffer
+	out := commandOutput{cancel: cancel}
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	if err := cmd.Run(); err != nil {
+	err := cmd.Run()
+	if out.exceeded {
+		return out.String(), errCommandOutputLimit
+	}
+	if err != nil {
 		return out.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(out.String()))
 	}
 	return out.String(), nil
+}
+
+const commandOutputLimit = 8 << 20
+
+var errCommandOutputLimit = errors.New("command output exceeds 8 MiB")
+
+// os/exec serializes writes when stdout and stderr share this writer.
+type commandOutput struct {
+	buffer   bytes.Buffer
+	cancel   context.CancelFunc
+	exceeded bool
+}
+
+func (o *commandOutput) String() string { return o.buffer.String() }
+
+func (o *commandOutput) Write(p []byte) (int, error) {
+	if len(p) > commandOutputLimit-o.buffer.Len() {
+		n, _ := o.buffer.Write(p[:commandOutputLimit-o.buffer.Len()])
+		o.exceeded = true
+		o.cancel()
+		return n, errCommandOutputLimit
+	}
+	return o.buffer.Write(p)
 }
 
 // A service's environment must never reach a process on the host: jexec is a dynamically

@@ -25,10 +25,10 @@ Username*) printf '%s\n' "$ANGEL_GIT_USERNAME" ;;
 esac
 `
 
-// gitAuth is the environment a checkout's git runs with, and a cleanup that removes the
+// gitCredentialEnv is the environment a checkout's git runs with, and a cleanup that removes the
 // files it needed. Every checkout gets an environment that ignores the host's own
 // credentials, keys and SSH config.
-func (a *Agent) gitAuth(rel api.Release) ([]string, func(), error) {
+func (a *Agent) gitCredentialEnv(rel api.Release) ([]string, func(), error) {
 	env := []string{"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "SSH_AUTH_SOCK="}
 	nothing := func() {}
 	if rel.GitPassword == "" && rel.GitUsername == "" && rel.GitSSHKey == "" {

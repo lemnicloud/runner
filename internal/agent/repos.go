@@ -860,8 +860,8 @@ func (a *Agent) measureRepoUsage(snap *api.WatchResponse) {
 		a.repoUsage = a.withVolumeRoots(map[string]api.RepoDisk{})
 		return
 	}
-	// Depth 2 is repos/<namespace>/<service>. used on the service includes its git store and releases.
-	space, err := zfsSpace(root, 2, "used")
+	// Depth 3 includes each family cache as well as namespace and service totals.
+	space, err := zfsSpace(root, 3, "used")
 	if err != nil {
 		a.log.Warn("measuring repository usage", "error", err)
 		return
@@ -893,17 +893,7 @@ func (a *Agent) measureRepoUsage(snap *api.WatchResponse) {
 			datasetUsed = space[ds]["used"]
 		}
 		cache := a.cacheDataset(store.namespaceID, store.serviceID)
-		var cacheUsed int64
-		haveCache := zfsExists(cache)
-		if haveCache {
-			out, err := run("zfs", "get", "-Hp", "-o", "value", "used", cache)
-			if err != nil {
-				a.log.Warn("measuring a build cache", "dataset", cache, "error", err)
-				haveCache = false
-			} else {
-				cacheUsed = int64(atoi(out))
-			}
-		}
+		cacheUsed, haveCache := space[cache]["used"]
 		usage[store.namespaceID] = noteFamilyDataset(disk, store.serviceID, datasetUsed, haveDataset, cacheUsed, haveCache)
 	}
 	// Depth 2 under the root is repos/<namespace>/<service>. Every one is reported, so the
