@@ -187,3 +187,13 @@ func TestVolumeQuotaFailureWithholdsNewSnapshots(t *testing.T) {
 		})
 	}
 }
+
+func TestVolumeBackupRejectsWrongArchiveFilename(t *testing.T) {
+	for _, name := range []string{"", "export.tar.gz", "export.zip"} {
+		a := &Agent{}
+		status := a.volumeBackupStatus(context.Background(), api.Volume{}, api.VolumeSnapshot{ID: "abcdefghijklmno", Backup: &api.VolumeBackup{ID: "abcdefghijklmno", ScheduleID: "abcdefghijklmno", Filename: name}}, "")
+		if status == nil || status.Status != "failed" {
+			t.Fatalf("accepted unsupported export filename %q", name)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -32,7 +33,7 @@ func (a *Agent) volumeBackupStatus(parent context.Context, v api.Volume, s api.V
 	request := *s.Backup
 	a.backupOnce.Do(func() { a.backupSlots = make(chan struct{}, 2) })
 	// IDs originate in the control plane, never in archive filenames or local paths.
-	if !recordIDRe.MatchString(request.ID) || !recordIDRe.MatchString(request.ScheduleID) {
+	if !recordIDRe.MatchString(request.ID) || !recordIDRe.MatchString(request.ScheduleID) || !strings.HasSuffix(request.Filename, ".tar.zst") {
 		return &api.VolumeBackupStatus{Status: "failed"}
 	}
 	work := &volumeBackupWork{result: api.VolumeBackupStatus{Status: "running"}}
