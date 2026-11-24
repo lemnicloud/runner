@@ -74,7 +74,7 @@ func (a *Agent) reconcileReleases(ctx context.Context, snap *api.WatchResponse) 
 			delete(a.state.Builds, id)
 		}
 	}
-	for _, step := range planReleases(a.cfg.BuildCache, a.building, a.cacheOwners, a.done, snap.Releases) {
+	for _, step := range planReleases(a.building, a.cacheOwners, a.done, snap.Releases) {
 		if step.wait {
 			a.noteCacheWait(snap, step.rel, step.busyKey)
 			continue
@@ -97,9 +97,8 @@ type scheduledRelease struct {
 	wait    bool
 }
 
-// planReleases decides which releases start. With the cache flag on, a family shares
-// one busy key so a branch waits for its parent and the other way around. Other families start.
-func planReleases(buildCache bool, building, owners map[string]string, done map[string]bool, releases []api.Release) []scheduledRelease {
+// planReleases serializes releases that share a family cache while other families start.
+func planReleases(building, owners map[string]string, done map[string]bool, releases []api.Release) []scheduledRelease {
 	byID := map[string]api.Release{}
 	for _, rel := range releases {
 		byID[rel.ID] = rel
@@ -107,14 +106,12 @@ func planReleases(buildCache bool, building, owners map[string]string, done map[
 	busy := map[string]bool{}
 	for id, svc := range building {
 		key := svc
-		if buildCache {
-			// owners keeps the store after the release leaves the snapshot, so a newer
-			// deploy of a sibling cannot start on the same cache.
-			if store := owners[id]; store != "" {
-				key = store
-			} else if rel, ok := byID[id]; ok {
-				key = rel.GitStoreService()
-			}
+		// owners keeps the store after the release leaves the snapshot, so a newer
+		// deploy of a sibling cannot start on the same cache.
+		if store := owners[id]; store != "" {
+			key = store
+		} else if rel, ok := byID[id]; ok {
+			key = rel.GitStoreService()
 		}
 		busy[key] = true
 	}
@@ -126,10 +123,7 @@ func planReleases(buildCache bool, building, owners map[string]string, done map[
 		if _, running := building[rel.ID]; running {
 			continue
 		}
-		key := rel.ServiceID
-		if buildCache {
-			key = rel.GitStoreService()
-		}
+		key := rel.GitStoreService()
 		if busy[key] {
 			out = append(out, scheduledRelease{rel: rel, busyKey: key, wait: true})
 			continue
@@ -149,7 +143,7 @@ func (a *Agent) endBuild(id string) {
 // noteCacheWait writes one build-log line when a release with a build script waits for
 // the family that shares its cache. Releases without a script have no build log.
 func (a *Agent) noteCacheWait(snap *api.WatchResponse, rel api.Release, store string) string {
-	if !a.cfg.BuildCache || rel.BuildScript == "" || a.cacheWaited[rel.ID] {
+	if rel.BuildScript == "" || a.cacheWaited[rel.ID] {
 		return ""
 	}
 	a.cacheWaited[rel.ID] = true

@@ -8,21 +8,17 @@ import (
 )
 
 func TestBuildProcessEnv(t *testing.T) {
-	got := buildProcessEnv("/mnt/cache", nil, map[string]string{"FOO": "from-service"}, "svc", "/home/svc")
+	got := buildProcessEnv(nil, map[string]string{"FOO": "from-service"}, "svc", "/home/svc")
 	if got["ANGEL_BUILD_CACHE"] != "/var/cache/angel" || got["FOO"] != "from-service" || got["HOME"] != "/home/svc" {
 		t.Fatalf("unset runner envs: %+v", got)
 	}
-	got = buildProcessEnv("/mnt/cache", map[string]string{}, map[string]string{"FOO": "from-service"}, "svc", "/home/svc")
+	got = buildProcessEnv(map[string]string{}, map[string]string{"FOO": "from-service"}, "svc", "/home/svc")
 	if got["ANGEL_BUILD_CACHE"] != "/var/cache/angel" || got["FOO"] != "from-service" {
 		t.Fatalf("empty runner envs: %+v", got)
 	}
-	got = buildProcessEnv("/mnt/cache", map[string]string{"npm_config_cache": "/var/cache/angel/npm", "FOO": "from-runner"}, map[string]string{"FOO": "from-service", "ANGEL_BUILD_CACHE": "/custom"}, "svc", "/home/svc")
+	got = buildProcessEnv(map[string]string{"npm_config_cache": "/var/cache/angel/npm", "FOO": "from-runner"}, map[string]string{"FOO": "from-service", "ANGEL_BUILD_CACHE": "/custom"}, "svc", "/home/svc")
 	if got["FOO"] != "from-service" || got["npm_config_cache"] != "/var/cache/angel/npm" || got["ANGEL_BUILD_CACHE"] != "/custom" || got["USER"] != "svc" {
 		t.Fatalf("precedence: %+v", got)
-	}
-	got = buildProcessEnv("", nil, map[string]string{"FOO": "1"}, "svc", "/home/svc")
-	if _, ok := got["ANGEL_BUILD_CACHE"]; ok {
-		t.Fatalf("flag off set the cache: %+v", got)
 	}
 }
 
@@ -61,9 +57,6 @@ func TestBuildFstabCache(t *testing.T) {
 	if !strings.Contains(got, "/cache\t/root/var/cache/angel\tnullfs\trw") {
 		t.Fatalf("fstab = %q", got)
 	}
-	if strings.Contains(buildFstab("/checkout", "", "/root", "/dir"), "var/cache/angel") {
-		t.Fatal("flag off still mounted the cache")
-	}
 }
 
 func TestPlanReleasesFamily(t *testing.T) {
@@ -72,7 +65,7 @@ func TestPlanReleasesFamily(t *testing.T) {
 	other := api.Release{ID: "ro", ServiceID: "other", ServiceName: "web", BuildScript: "make"}
 
 	building := map[string]string{"rp": "parent"}
-	steps := planReleases(true, building, nil, nil, []api.Release{parent, branch, other})
+	steps := planReleases(building, nil, nil, []api.Release{parent, branch, other})
 	if len(steps) != 2 || !steps[0].wait || steps[0].rel.ID != "rb" || steps[0].busyKey != "parent" || steps[1].rel.ID != "ro" || steps[1].wait {
 		t.Fatalf("branch waits, other family starts: %+v", steps)
 	}
@@ -81,17 +74,12 @@ func TestPlanReleasesFamily(t *testing.T) {
 	}
 
 	building = map[string]string{"rb": "branch"}
-	steps = planReleases(true, building, nil, nil, []api.Release{parent, branch})
+	steps = planReleases(building, nil, nil, []api.Release{parent, branch})
 	if len(steps) != 1 || !steps[0].wait || steps[0].rel.ID != "rp" || steps[0].busyKey != "parent" {
 		t.Fatalf("parent waits for the branch: %+v", steps)
 	}
 
-	steps = planReleases(false, map[string]string{"rp": "parent"}, nil, nil, []api.Release{branch, other})
-	if len(steps) != 2 || steps[0].wait || steps[0].busyKey != "branch" || steps[1].wait || steps[1].busyKey != "other" {
-		t.Fatalf("flag off keeps one build per service: %+v", steps)
-	}
-
-	steps = planReleases(true, map[string]string{"rb": "branch"}, map[string]string{"rb": "parent"}, nil, []api.Release{parent})
+	steps = planReleases(map[string]string{"rb": "branch"}, map[string]string{"rb": "parent"}, nil, []api.Release{parent})
 	if len(steps) != 1 || !steps[0].wait || steps[0].rel.ID != "rp" || steps[0].busyKey != "parent" {
 		t.Fatalf("a branch build dropped from the snapshot still holds the cache: %+v", steps)
 	}
@@ -103,7 +91,7 @@ func TestCacheWaitLine(t *testing.T) {
 	plain := branch
 	plain.BuildScript = ""
 	snap := &api.WatchResponse{Releases: []api.Release{parent, branch}}
-	a := &Agent{cfg: &Config{BuildCache: true}, building: map[string]string{"rp": "parent"}, cacheWaited: map[string]bool{}}
+	a := &Agent{building: map[string]string{"rp": "parent"}, cacheWaited: map[string]bool{}}
 	if a.noteCacheWait(snap, plain, "parent") != "" {
 		t.Fatal("a release without a build script was logged")
 	}
@@ -113,10 +101,6 @@ func TestCacheWaitLine(t *testing.T) {
 	}
 	if again := a.noteCacheWait(snap, branch, "parent"); again != "" {
 		t.Fatalf("second line = %q", again)
-	}
-	off := &Agent{cfg: &Config{}, building: map[string]string{"rp": "parent"}, cacheWaited: map[string]bool{}}
-	if off.noteCacheWait(snap, branch, "parent") != "" {
-		t.Fatal("flag off wrote a waiting line")
 	}
 }
 

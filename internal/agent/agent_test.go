@@ -462,7 +462,7 @@ func TestRuntimePathCommandLookup(t *testing.T) {
 	}
 	for name, script := range map[string]string{
 		"service": serviceScript,
-		"build":   envScript(buildProcessEnv("", nil, runtimeEnv, "svc", "/home/svc")),
+		"build":   envScript(buildProcessEnv(nil, runtimeEnv, "svc", "/home/svc")),
 		"console": shellEnvScript(envPath, "svc", "/home/svc"),
 	} {
 		t.Run(name, func(t *testing.T) {

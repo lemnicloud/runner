@@ -236,3 +236,7 @@ For routine binary/configuration updates, run
 `ansible-playbook ansible.yaml --tags application`. This applies the prebuilt
 runner and host settings without running kernel-module builds, package installs,
 network setup or PF changes. Run the full playbook only for host provisioning.
+
+Every build jail mounts its service family's persistent cache at
+`/var/cache/angel`. Use the platform setting `runner.build_cache_envs` to point
+build tools at the cache.

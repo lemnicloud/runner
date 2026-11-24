@@ -41,9 +41,6 @@ type Config struct {
 	GRPCServerName string `json:"grpc_server_name,omitempty"`
 	// GRPCPlaintext defaults to true. Explicit false selects verified TLS.
 	GRPCPlaintext bool `json:"grpc_plaintext"`
-	// BuildCache mounts one cache per service family into build jails. Off leaves
-	// checkouts and builds as they are.
-	BuildCache bool `json:"build_cache"`
 }
 
 func LoadConfig(path string) (*Config, error) {

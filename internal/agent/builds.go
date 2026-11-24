@@ -76,10 +76,7 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 		return
 	}
 	go func() {
-		var cacheEnvs map[string]string
-		if cachePath != "" {
-			cacheEnvs = buildCacheEnvs(snap.Config)
-		}
+		cacheEnvs := buildCacheEnvs(snap.Config)
 		meta := buildLogMeta{
 			AccountID:   rel.LogAccountID,
 			NamespaceID: rel.NamespaceID,
@@ -180,10 +177,8 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	if err := os.MkdirAll(a.cfg.JailConfDir, 0o700); err != nil {
 		return err
 	}
-	if cachePath != "" {
-		if err := prepareCacheDir(root); err != nil {
-			return err
-		}
+	if err := prepareCacheDir(root); err != nil {
+		return err
 	}
 	if err := os.WriteFile(fstab, []byte(buildFstab(checkout, cachePath, root, dir)), 0o600); err != nil {
 		return err
@@ -232,7 +227,7 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	if err != nil {
 		return err
 	}
-	env := buildProcessEnv(cachePath, cacheEnvs, rel.BuildEnv, user, home)
+	env := buildProcessEnv(cacheEnvs, rel.BuildEnv, user, home)
 	envFile, err := inputPipe(envScript(env))
 	if err != nil {
 		return err
@@ -250,7 +245,7 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 		}
 	}}
 	cmd.Stdout, cmd.Stderr = out, out
-	if cacheLine != "" && a.logs != nil {
+	if a.logs != nil {
 		a.logs.writeText(meta, cacheLine+"\n")
 	}
 	err = cmd.Run()
@@ -304,23 +299,16 @@ func buildMessage(err error) string {
 	return "The build couldn't be started. If this keeps happening, contact your administrator."
 }
 
-// buildFstab mounts the checkout read-write and, when a cache is in use, the family cache.
+// buildFstab mounts the checkout and the family build cache read-write.
 func buildFstab(checkout, cachePath, root, dir string) string {
-	lines := fmt.Sprintf("%s\t%s/srv\tnullfs\trw\t0\t0\n", checkout, root)
-	if cachePath != "" {
-		lines += fmt.Sprintf("%s\t%s/var/cache/angel\tnullfs\trw\t0\t0\n", cachePath, root)
-	}
-	lines += fmt.Sprintf("%s\t%s/var/angel-build\tnullfs\tro\t0\t0\n", dir, root)
-	return lines
+	return fmt.Sprintf("%s\t%s/srv\tnullfs\trw\t0\t0\n%s\t%s/var/cache/angel\tnullfs\trw\t0\t0\n%s\t%s/var/angel-build\tnullfs\tro\t0\t0\n",
+		checkout, root, cachePath, root, dir, root)
 }
 
 // buildProcessEnv is the build's environment, weakest first: the cache path, the runner's
 // cache variables, the release's variables, then the account.
-func buildProcessEnv(cachePath string, cacheEnvs, service map[string]string, user, home string) map[string]string {
-	merged := map[string]string{}
-	if cachePath != "" {
-		merged["ANGEL_BUILD_CACHE"] = "/var/cache/angel"
-	}
+func buildProcessEnv(cacheEnvs, service map[string]string, user, home string) map[string]string {
+	merged := map[string]string{"ANGEL_BUILD_CACHE": "/var/cache/angel"}
 	for k, v := range cacheEnvs {
 		merged[k] = v
 	}
@@ -369,7 +357,7 @@ func prepareCacheDir(root string) error {
 // of the dataset. It runs before checkouts, so a full repository quota can still be freed.
 // A cache a build is using is left until that build finishes.
 func (a *Agent) reconcileBuildCaches(snap *api.WatchResponse) {
-	if !a.cfg.BuildCache || snap == nil {
+	if snap == nil {
 		return
 	}
 	busy := busyBuildCaches(a.building, a.cacheOwners, snap)
@@ -437,12 +425,9 @@ func busyBuildCaches(building, owners map[string]string, snap *api.WatchResponse
 	return busy
 }
 
-// prepareBuildCache creates the family's cache when the flag is on. A missing generation
+// prepareBuildCache creates or reuses the family's cache. A missing generation
 // property counts as 0. The dataset is replaced only when the number differs.
 func (a *Agent) prepareBuildCache(rel api.Release) (string, string, error) {
-	if !a.cfg.BuildCache {
-		return "", "", nil
-	}
 	id := rel.GitStoreService()
 	ds := a.cacheDataset(rel.NamespaceID, id)
 	exists := zfsExists(ds)
