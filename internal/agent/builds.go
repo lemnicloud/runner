@@ -457,16 +457,16 @@ func (a *Agent) prepareBuildCache(rel api.Release) (string, string, error) {
 	return mp, line, nil
 }
 
-// cachePlan says whether the cache dataset must be created, and the first build-log word.
+// cachePlan says whether the cache dataset must be created and what to log after preparation.
 // A missing property ("-") is generation 0, so a new cache is kept.
 func cachePlan(property string, generation int64, exists bool) (recreate bool, line string) {
 	if !exists {
-		return true, "empty"
+		return true, "Created a build cache at /var/cache/angel for future builds."
 	}
 	if cacheGeneration(property) != generation {
-		return true, "cleared on request"
+		return true, "Reset the build cache at /var/cache/angel on request."
 	}
-	return false, "warm"
+	return false, "Using the existing build cache at /var/cache/angel."
 }
 
 func cacheGeneration(raw string) int64 {

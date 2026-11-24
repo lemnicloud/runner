@@ -32,19 +32,19 @@ func TestBranchUsesParentCache(t *testing.T) {
 
 func TestCachePlan(t *testing.T) {
 	recreate, line := cachePlan("-", 0, true)
-	if recreate || line != "warm" {
+	if recreate || line != "Using the existing build cache at /var/cache/angel." {
 		t.Fatalf("missing property with generation 0: recreate=%v line=%s", recreate, line)
 	}
 	recreate, line = cachePlan("0", 0, true)
-	if recreate || line != "warm" {
+	if recreate || line != "Using the existing build cache at /var/cache/angel." {
 		t.Fatalf("generation 0 kept: recreate=%v line=%s", recreate, line)
 	}
 	recreate, line = cachePlan("1", 2, true)
-	if !recreate || line != "cleared on request" {
+	if !recreate || line != "Reset the build cache at /var/cache/angel on request." {
 		t.Fatalf("mismatch: recreate=%v line=%s", recreate, line)
 	}
 	recreate, line = cachePlan("-", 0, false)
-	if !recreate || line != "empty" {
+	if !recreate || line != "Created a build cache at /var/cache/angel for future builds." {
 		t.Fatalf("missing dataset: recreate=%v line=%s", recreate, line)
 	}
 	if cacheGeneration("-") != 0 || cacheGeneration("") != 0 || cacheGeneration("3") != 3 {
