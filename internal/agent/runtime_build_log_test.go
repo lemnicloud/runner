@@ -28,7 +28,7 @@ func TestRuntimeBuildStageFailureContext(t *testing.T) {
 	var lines []string
 	p := runtimeBuildProgress{emit: func(s string) { lines = append(lines, s) }}
 	sentinel := errors.New("could not install package")
-	if e := p.stage("Install base packages", func() error { return sentinel }); !errors.Is(e, sentinel) || !strings.Contains(e.Error(), "==> angelcloud :: Stage 01 of 13 :: Install base packages") {
+	if e := p.stage("Install base packages", func() error { return sentinel }); !errors.Is(e, sentinel) || !strings.Contains(e.Error(), "==> angelbase :: Stage 01 of 13 :: Install base packages") {
 		t.Fatal(e)
 	}
 	output := strings.Join(lines, "\n")
@@ -45,7 +45,7 @@ func TestRuntimeBuildInvalidDefinitionLogsFailureWithoutHostCommands(t *testing.
 		t.Fatal(err)
 	}
 	output := runtimeLogMessages(t, l)
-	for _, want := range []string{"BUILD START", "version=2", "==> angelcloud :: Stage 01 of 13 :: Decode runtime definition :: START", "FAILED after", "BUILD FAILED"} {
+	for _, want := range []string{"BUILD START", "version=2", "==> angelbase :: Stage 01 of 13 :: Decode runtime definition :: START", "FAILED after", "BUILD FAILED"} {
 		if !strings.Contains(output, want) {
 			t.Errorf("missing %q in %s", want, output)
 		}

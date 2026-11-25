@@ -18,7 +18,7 @@ type runtimeBuildProgress struct {
 
 func (p *runtimeBuildProgress) stage(title string, run func() error) error {
 	p.current++
-	label := fmt.Sprintf("==> angelcloud :: Stage %02d of %02d :: %s", p.current, runtimeBuildStages, title)
+	label := fmt.Sprintf("==> angelbase :: Stage %02d of %02d :: %s", p.current, runtimeBuildStages, title)
 	p.emit(label + " :: START")
 	started := time.Now()
 	err := run()
