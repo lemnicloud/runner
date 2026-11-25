@@ -76,6 +76,7 @@ func snapshotFromProto(s *runnerv1.Snapshot, runnerID string) (*api.WatchRespons
 			b := q.GetBytes()
 			row.Bytes = &b
 		}
+		row.BuildSeconds, row.BuildBytes = q.BuildSeconds, q.BuildBytes
 		out.Quotas = append(out.Quotas, row)
 	}
 	for _, r := range s.GetRepos() {

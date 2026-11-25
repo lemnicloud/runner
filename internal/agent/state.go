@@ -24,6 +24,9 @@ type localCell struct {
 	Generation int       `json:"generation"` // bumped on every start of the cell's jail
 	Service    string    `json:"service"`
 	StartedAt  time.Time `json:"started_at"`
+	// Stopping is a cell whose jail is being removed. It keeps its index until the removal
+	// is done, and is never started or checked meanwhile. A restart finds it and stops it again.
+	Stopping bool `json:"stopping,omitempty"`
 }
 
 func loadState(path string) (*state, error) {

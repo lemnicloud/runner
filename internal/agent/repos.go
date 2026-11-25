@@ -851,7 +851,7 @@ func (a *Agent) reconcileDrops(ctx context.Context, snap *api.WatchResponse) {
 func (a *Agent) measureRepoUsage(snap *api.WatchResponse) {
 	root := a.cfg.ZFSPrefix + "/repos"
 	if !zfsExists(root) {
-		a.repoUsage = a.withVolumeRoots(map[string]api.RepoDisk{})
+		a.setRepoUsage(a.withVolumeRoots(map[string]api.RepoDisk{}))
 		return
 	}
 	// Depth 3 includes each family cache as well as namespace and service totals.
@@ -907,7 +907,18 @@ func (a *Agent) measureRepoUsage(snap *api.WatchResponse) {
 		}
 		usage[namespaceID] = disk
 	}
-	a.repoUsage = a.withVolumeRoots(usage)
+	a.setRepoUsage(a.withVolumeRoots(usage))
+}
+
+// setRepoUsage publishes a fresh usage map for heartbeats. The map is never changed after.
+func (a *Agent) setRepoUsage(usage map[string]api.RepoDisk) { a.repoUsage.Store(&usage) }
+
+// loadRepoUsage is the last measured usage, or nil before the first measurement.
+func (a *Agent) loadRepoUsage() map[string]api.RepoDisk {
+	if p := a.repoUsage.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // cacheStore is a service that holds a family's Git store and build cache.

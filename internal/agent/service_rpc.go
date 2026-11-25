@@ -56,7 +56,7 @@ func (a *Agent) runServiceRPC(parent context.Context, req *rv.ServiceRPCRequest)
 	lc := a.state.Cells[req.CellId]
 	gen := 0
 	matched := false
-	if lc != nil && a.snap != nil {
+	if lc != nil && !lc.Stopping && a.snap != nil { // a stopping cell is as good as gone
 		gen = lc.Generation
 		for _, c := range a.snap.Cells {
 			if c.ID == req.CellId && c.RuntimeVersion == req.RuntimeVersion {

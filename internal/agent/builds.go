@@ -21,7 +21,53 @@ import (
 // tier limits. Its output goes to the namespace's VictoriaLogs tenant. The jail and its
 // clone are then destroyed.
 
-const buildTimeout = 30 * time.Minute
+// buildWaitDelay is how long cmd.Run waits for a build's output pipe after the shell has
+// exited or been killed. A background process can hold the pipe open forever.
+var buildWaitDelay = 10 * time.Second
+
+// buildLimits are a namespace's build limits. A nil field is no limit; 0 allows no builds.
+type buildLimits struct {
+	Seconds *int64
+	Bytes   *int64
+}
+
+// buildLimitsFor finds the build limits of one namespace in the snapshot's quotas.
+func buildLimitsFor(quotas []api.NamespaceQuota, namespaceID string) buildLimits {
+	for _, q := range quotas {
+		if q.NamespaceID == namespaceID {
+			return buildLimits{Seconds: q.BuildSeconds, Bytes: q.BuildBytes}
+		}
+	}
+	return buildLimits{}
+}
+
+// none reports whether builds are not allowed.
+func (l buildLimits) none() bool {
+	return l.Seconds != nil && *l.Seconds <= 0 || l.Bytes != nil && *l.Bytes <= 0
+}
+
+// timeLimit is the longest a build may run; 0 means no limit.
+func (l buildLimits) timeLimit() time.Duration {
+	if l.Seconds == nil {
+		return 0
+	}
+	return time.Duration(*l.Seconds) * time.Second
+}
+
+// newBuildCmd is the command that runs a build. It always has a WaitDelay, so Run returns
+// even when a background process holds the output pipe, and kill runs when the context ends,
+// to stop everything in the build jail and not only the shell.
+func newBuildCmd(ctx context.Context, kill func(), argv ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.WaitDelay = buildWaitDelay
+	cmd.Cancel = func() error {
+		if kill != nil {
+			kill()
+		}
+		return cmd.Process.Kill()
+	}
+	return cmd
+}
 
 func buildJailName(releaseID string) string { return "b" + releaseID }
 func buildDir(releaseID string) string      { return "/var/run/angel/build-" + releaseID }
@@ -33,10 +79,15 @@ func (a *Agent) buildDataset(releaseID string) string {
 // startBuild reserves an address for a release's build and runs it in the background, so a
 // long build never holds up the rest of the runner. Called with a.mu held.
 func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api.Release, sha, checkout string, refs refCheck) {
+	limits := buildLimitsFor(snap.Quotas, rel.NamespaceID)
 	fail := func(msg string) {
 		a.done[rel.ID] = true
 		gone := a.destroyReleaseDataset(rel)
 		a.report(ctx, "/internal/releases/"+rel.ID+"/status", refs.apply(api.ReleaseStatus{Status: "failed", Error: msg, DatasetGone: gone}))
+	}
+	if limits.none() {
+		fail("Builds aren't allowed in this namespace.")
+		return
 	}
 	var rv *api.RuntimeVersion
 	for i := range snap.Runtimes {
@@ -85,7 +136,7 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 			ReleaseID:   rel.ID,
 			RunnerID:    snap.Runner.ID,
 		}
-		err := a.build(ctx, rel, *rv, subnet, index, checkout, cachePath, cacheLine, cacheEnvs, meta)
+		err := a.build(ctx, rel, *rv, subnet, index, checkout, cachePath, cacheLine, cacheEnvs, meta, limits)
 		garbage := a.teardownBuild(rel.ID, index)
 		// Publish while this release still holds the family's turn, so the next checkout
 		// cannot clone the dataset mid-swap.
@@ -124,7 +175,7 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 }
 
 // build runs a release's build script. Output is shipped as it is written.
-func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersion, subnet string, index int, checkout, cachePath, cacheLine string, cacheEnvs map[string]string, meta buildLogMeta) error {
+func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersion, subnet string, index int, checkout, cachePath, cacheLine string, cacheEnvs map[string]string, meta buildLogMeta, limits buildLimits) error {
 	if err := requireResourceHiding(); err != nil {
 		return err
 	}
@@ -135,7 +186,12 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 		_, _ = run("zfs", "destroy", "-r", ds)
 	}
 	// Writable: tools cache into $HOME and write to /tmp. It's thrown away afterwards.
-	if _, err := run("zfs", "clone", template, ds); err != nil {
+	// A quota keeps a build from filling the pool through /tmp, /var/tmp or $HOME.
+	clone := []string{"clone"}
+	if limits.Bytes != nil {
+		clone = append(clone, "-o", "quota="+strconv.FormatInt(*limits.Bytes, 10))
+	}
+	if _, err := run("zfs", append(clone, template, ds)...); err != nil {
 		return err
 	}
 	root, err := zfsMountpoint(ds)
@@ -233,9 +289,13 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 		return err
 	}
 	defer envFile.Close()
-	ctx, cancel := context.WithTimeout(ctx, buildTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "jexec", "-U", user, name, "/bin/sh", "-c",
+	if d := limits.timeLimit(); d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
+	killJail := func() { _, _ = run("jail", "-f", conf, "-r", name) }
+	cmd := newBuildCmd(ctx, killJail, "jexec", "-U", user, name, "/bin/sh", "-c",
 		jailEnvPrelude+`cd "$1" && exec /bin/sh -e /var/angel-build/build.sh`, "build", "/srv/"+strings.TrimPrefix(rel.RootDir, "/"))
 	cmd.Env = jailExecEnv
 	cmd.ExtraFiles = []*os.File{envFile}
@@ -250,10 +310,27 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	}
 	err = cmd.Run()
 	out.flush()
+	// The script finished, but something it started still held the output. Teardown ends it.
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
 	if ctx.Err() == context.DeadlineExceeded {
-		err = errBuildTimeout
+		return &buildTimeoutError{Limit: limits.timeLimit()}
+	}
+	if err != nil && limits.Bytes != nil && cloneFull(ds, *limits.Bytes) {
+		return &buildDiskError{Bytes: *limits.Bytes}
 	}
 	return err
+}
+
+// cloneFull reports whether a build's clone has used its quota, give or take a block.
+func cloneFull(ds string, quota int64) bool {
+	out, err := run("zfs", "get", "-Hp", "-o", "value", "used", ds)
+	if err != nil {
+		return false
+	}
+	used, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	return err == nil && used+(1<<20) >= quota
 }
 
 // teardownBuild removes a build's jail, network, limits and files. Its dataset is destroyed
@@ -282,17 +359,54 @@ func (a *Agent) teardownBuild(releaseID string, index int) string {
 	return ""
 }
 
-var errBuildTimeout = errors.New("build timed out")
+// buildTimeoutError is a build stopped at its namespace's time limit.
+type buildTimeoutError struct{ Limit time.Duration }
+
+func (e *buildTimeoutError) Error() string { return "build timed out after " + e.Limit.String() }
+
+// buildDiskError is a build that used its clone's whole quota.
+type buildDiskError struct{ Bytes int64 }
+
+func (e *buildDiskError) Error() string { return "build used its disk quota" }
+
+// formatBuildTime is "5 minutes" for a whole number of minutes, and seconds otherwise.
+func formatBuildTime(d time.Duration) string {
+	s := int64(d / time.Second)
+	if s >= 60 && s%60 == 0 {
+		return countOf(s/60, "minute")
+	}
+	return countOf(s, "second")
+}
+
+// formatBuildBytes is "1 GB" for a whole number of gigabytes, and MB otherwise.
+func formatBuildBytes(b int64) string {
+	mb := b >> 20
+	if mb >= 1024 && mb%1024 == 0 {
+		return fmt.Sprintf("%d GB", mb/1024)
+	}
+	return fmt.Sprintf("%d MB", mb)
+}
+
+func countOf(n int64, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
+}
 
 // buildMessage explains a failed build to the service's owner. The log is in VictoriaLogs.
 func buildMessage(err error) string {
 	var exit *exec.ExitError
 	var pub *publishError
+	var timeout *buildTimeoutError
+	var disk *buildDiskError
 	switch {
 	case errors.As(err, &pub):
 		return pub.reason
-	case errors.Is(err, errBuildTimeout):
-		return fmt.Sprintf("The build took longer than %d minutes.", int(buildTimeout.Minutes()))
+	case errors.As(err, &timeout):
+		return fmt.Sprintf("The build took longer than %s.", formatBuildTime(timeout.Limit))
+	case errors.As(err, &disk):
+		return fmt.Sprintf("The build used more than %s of disk outside /srv and the build cache.", formatBuildBytes(disk.Bytes))
 	case errors.As(err, &exit):
 		return fmt.Sprintf("The build failed with exit status %d. See the build log.", exit.ExitCode())
 	}

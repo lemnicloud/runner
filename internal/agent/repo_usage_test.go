@@ -35,7 +35,7 @@ DATA
 	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 	a := &Agent{cfg: &Config{ZFSPrefix: "test"}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	a.measureRepoUsage(&api.WatchResponse{Quotas: []api.NamespaceQuota{{NamespaceID: "ns"}}, Repos: []api.Repo{{NamespaceID: "ns", ServiceID: "branch", GitStore: "parent"}}})
-	disk := a.repoUsage["ns"]
+	disk := a.loadRepoUsage()["ns"]
 	if disk.Used != 5000 || disk.Services["parent"] != 4200 || disk.Caches["parent"] != 800 || disk.Services["branch"] != 800 {
 		t.Fatalf("usage = %+v", disk)
 	}

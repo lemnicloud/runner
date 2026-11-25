@@ -354,7 +354,7 @@ func TestEncryptionOnHost(t *testing.T) {
 			t.Fatal(err)
 		}
 		a.measureRepoUsage(s)
-		got := a.repoUsage[ns].Datasets
+		got := a.loadRepoUsage()[ns].Datasets
 		slices.Sort(got)
 		if !slices.Equal(got, []string{gone, kept, used}) {
 			t.Fatalf("reported %q", got)
@@ -383,7 +383,7 @@ func TestEncryptionOnHost(t *testing.T) {
 		}
 		a.reconcileNamespaceKeys(s)
 		a.measureRepoUsage(s)
-		if got := a.repoUsage[ns].Datasets; !slices.Equal(got, []string{used}) {
+		if got := a.loadRepoUsage()[ns].Datasets; !slices.Equal(got, []string{used}) {
 			t.Fatalf("reported after drops %q", got)
 		}
 	})
@@ -407,8 +407,8 @@ func TestEncryptionOnHost(t *testing.T) {
 			t.Fatal(err)
 		}
 		a.measureRepoUsage(s)
-		if disk := a.repoUsage[gone]; !disk.VolumeRoot || len(disk.Datasets) != 0 {
-			t.Fatalf("usage = %+v, in %d namespaces", disk, len(a.repoUsage))
+		if disk := a.loadRepoUsage()[gone]; !disk.VolumeRoot || len(disk.Datasets) != 0 {
+			t.Fatalf("usage = %+v, in %d namespaces", disk, len(a.loadRepoUsage()))
 		}
 		// A file in a root that should hold none.
 		strayRoot := prefix + "/repos/" + full

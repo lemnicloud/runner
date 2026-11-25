@@ -47,7 +47,7 @@ func (a *Agent) startShell(open *runnerv1.OpenShell) string {
 	a.mu.Lock()
 	lc := a.state.Cells[open.GetCellId()]
 	gen := 0
-	if lc != nil {
+	if lc != nil && !lc.Stopping { // a stopping cell is as good as gone
 		gen = lc.Generation
 	}
 	a.mu.Unlock()
@@ -61,7 +61,7 @@ func (a *Agent) bridgeGRPCShell(open *runnerv1.OpenShell, stream runnerv1.Runner
 	a.mu.Lock()
 	lc := a.state.Cells[open.GetCellId()]
 	gen := 0
-	if lc != nil {
+	if lc != nil && !lc.Stopping { // a stopping cell is as good as gone
 		gen = lc.Generation
 	}
 	a.mu.Unlock()

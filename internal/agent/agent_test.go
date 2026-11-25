@@ -249,7 +249,7 @@ func TestBuildHelpers(t *testing.T) {
 	if !strings.Contains(env, "HOME='/home/svc'") || !strings.Contains(env, "USER='postgres'") || !strings.Contains(env, "NODE_ENV='production'") || strings.Contains(env, "/tmp") {
 		t.Errorf("build env = %s", env)
 	}
-	if msg := buildMessage(errBuildTimeout); !strings.Contains(msg, "30 minutes") {
+	if msg := buildMessage(&buildTimeoutError{Limit: 5 * time.Minute}); msg != "The build took longer than 5 minutes." {
 		t.Errorf("timeout message = %q", msg)
 	}
 	exit := exec.Command("sh", "-c", "exit 3").Run()

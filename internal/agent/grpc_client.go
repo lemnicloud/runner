@@ -240,9 +240,7 @@ func (a *Agent) flushReports(stream runnerv1.Runner_ConnectClient) error {
 }
 
 func (a *Agent) heartbeatMsg() *runnerv1.RunnerToBackend {
-	a.mu.Lock()
-	usage := a.repoUsage
-	a.mu.Unlock()
+	usage := a.loadRepoUsage() // never a.mu: a slow reconcile must not hold up heartbeats
 	hb := &runnerv1.Heartbeat{AppliedRevision: a.applied.Load()}
 	if usage != nil {
 		hb.RepoUsage = &runnerv1.RepoUsage{ByNamespace: map[string]*runnerv1.RepoDisk{}}

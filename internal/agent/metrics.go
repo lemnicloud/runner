@@ -67,7 +67,7 @@ func (a *Agent) saveMetricsTargets(snap *api.WatchResponse) {
 	}
 	for _, c := range snap.Cells {
 		lc := a.state.Cells[c.ID]
-		if c.DesiredState != "running" || lc == nil || lc.Generation == 0 {
+		if c.DesiredState != "running" || lc == nil || lc.Generation == 0 || lc.Stopping {
 			continue
 		}
 		mc := metricsCell{

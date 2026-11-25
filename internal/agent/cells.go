@@ -84,6 +84,9 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 		if _, snapshot := a.templateDataset(rv); !zfsExists(snapshot) {
 			continue
 		}
+		if lc := a.state.Cells[cell.ID]; lc != nil && lc.Stopping {
+			continue // the old jail is still being removed; the pass after the stop starts it fresh
+		}
 		if err := a.ensureCell(snap, cell, rv); err != nil {
 			a.log.Error("cell failed", "service", cell.ServiceName, "cell", cell.ID, "error", err)
 			// The details are for operators, except the few the service's owner can act on.
@@ -108,16 +111,20 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 		a.reportCell(ctx, c.cell.ID, status)
 	}
 
-	// Any cell here that isn't wanted any more (stopped, deleted or moved) is removed.
-	for id := range a.state.Cells {
-		if wanted[id] {
+	// Any cell here that isn't wanted any more (stopped, deleted or moved) is removed. Removing
+	// a jail can take a minute (a process that ignores SIGTERM), so it runs in the background,
+	// off a.mu. Until it is gone the cell keeps its entry and address, and isn't started again.
+	for id, lc := range a.state.Cells {
+		if wanted[id] && !lc.Stopping {
 			continue
 		}
-		if err := a.destroyCell(id); err != nil {
-			a.log.Error("destroying cell", "cell", id, "error", err)
+		if lc.Generation == 0 {
+			// Never started here: nothing to stop.
+			a.forgetCell(id)
+			a.reportStopped(ctx, snap, id)
 			continue
 		}
-		a.reportStopped(ctx, snap, id)
+		a.beginStop(ctx, snap, id, lc)
 	}
 	// Cells stopped before they ever started here.
 	for _, cell := range snap.Cells {
@@ -161,11 +168,93 @@ func (a *Agent) runCellChecks(checks []*cellCheck) {
 }
 
 func (a *Agent) reportStopped(ctx context.Context, snap *api.WatchResponse, id string) {
+	a.reportKnownCell(ctx, snap, id, "stopped")
+}
+
+// reportKnownCell reports a cell's state when the snapshot still has the cell.
+func (a *Agent) reportKnownCell(ctx context.Context, snap *api.WatchResponse, id, actual string) {
 	for _, cell := range snap.Cells {
 		if cell.ID == id {
-			a.reportCell(ctx, id, api.CellStatus{ActualState: "stopped"})
+			a.reportCell(ctx, id, api.CellStatus{ActualState: actual})
 		}
 	}
+}
+
+// stopSlots limits how many cells' jails are removed at once.
+const stopSlots = 16
+
+// beginStop marks a cell as stopping and removes its jail in the background, unless that is
+// already under way. The cell stays in the state, so its address is not handed out, and the
+// mark is saved, so a restart stops it again. Called with a.mu held.
+func (a *Agent) beginStop(ctx context.Context, snap *api.WatchResponse, id string, lc *localCell) {
+	if a.stopping[id] {
+		return
+	}
+	if a.stopping == nil {
+		a.stopping = map[string]bool{}
+	}
+	if a.stopSlots == nil {
+		a.stopSlots = make(chan struct{}, stopSlots)
+	}
+	if !lc.Stopping {
+		lc.Stopping = true
+		a.log.Info("cell stopping", "cell", id)
+	}
+	if !cellWanted(snap, id) {
+		a.reportKnownCell(ctx, snap, id, "stopping")
+	}
+	a.stopping[id] = true
+	a.stops.Add(1)
+	go a.runStop(ctx, id, lc.Generation, lc.Index)
+}
+
+// runStop removes a stopping cell's jail without a.mu, then forgets the cell and asks for
+// another pass, which starts it fresh if it is wanted again. Once it has a slot the removal
+// always finishes, even on shutdown: a jail left half removed would leak its addresses.
+func (a *Agent) runStop(ctx context.Context, id string, gen, index int) {
+	defer a.stops.Done()
+	select {
+	case a.stopSlots <- struct{}{}:
+	case <-ctx.Done():
+		// Still marked stopping in the state: the next run stops it.
+		a.mu.Lock()
+		delete(a.stopping, id)
+		a.mu.Unlock()
+		return
+	}
+	remove := a.removeJail
+	if a.removeJailFunc != nil {
+		remove = a.removeJailFunc
+	}
+	err := remove(id, gen, index)
+	<-a.stopSlots
+
+	a.mu.Lock()
+	delete(a.stopping, id)
+	if err != nil {
+		a.mu.Unlock()
+		a.log.Error("stopping cell", "cell", id, "error", err)
+		return // still stopping: the next pass tries again
+	}
+	a.jailRemoved(id, gen)
+	a.forgetCell(id)
+	if snap := a.snap; snap != nil && !cellWanted(snap, id) {
+		a.reportStopped(context.WithoutCancel(ctx), snap, id)
+	}
+	if err := a.state.save(a.cfg.StateFile); err != nil {
+		a.log.Error("saving state", "error", err)
+	}
+	a.mu.Unlock()
+	a.requestReconcile()
+}
+
+func cellWanted(snap *api.WatchResponse, id string) bool {
+	for _, cell := range snap.Cells {
+		if cell.ID == id && cell.DesiredState == "running" {
+			return true
+		}
+	}
+	return false
 }
 
 // ensureCell starts a cell's jail if it isn't running. A cell's release and environment
@@ -488,15 +577,25 @@ func platformLink(subnet string, index int, jail string, port, upMbit, downMbit 
 	return nil
 }
 
-// stopCell removes a cell's current jail but keeps its address. Its dataset is destroyed
-// now if possible, otherwise later: a removed VNET jail lingers as "dying" while its TCP
-// connections time out (about a minute), keeping the dataset busy.
+// stopCell removes a cell's current jail but keeps its address. Called with a.mu held, for a
+// jail that died: removing a live one is done off the lock (see beginStop).
 func (a *Agent) stopCell(id string) error {
 	lc := a.state.Cells[id]
 	if lc == nil || lc.Generation == 0 {
 		return nil
 	}
-	name := jailName(id, lc.Generation)
+	if err := a.removeJail(id, lc.Generation, lc.Index); err != nil {
+		return err
+	}
+	a.jailRemoved(id, lc.Generation)
+	return nil
+}
+
+// removeJail removes a jail and its network plumbing. It only runs commands and touches no
+// agent state, so it runs without a.mu: a process that ignores SIGTERM keeps it waiting for
+// stop.sh (25 s) and then stop.timeout (30 s).
+func (a *Agent) removeJail(id string, gen, index int) error {
+	name := jailName(id, gen)
 	if jailRunning(name) {
 		if _, err := run("jail", "-f", a.confPath(id), "-r", name); err != nil {
 			return err
@@ -504,15 +603,21 @@ func (a *Agent) stopCell(id string) error {
 	}
 	_, _ = run("rctl", "-r", "jail:"+name)
 	_, _ = run("pfctl", "-a", "angel/"+name, "-F", "rules")
-	deletePipes(lc.Index)
-	_, _ = run("ifconfig", epair(lc.Index)+"a", "destroy")
-	_, _ = run("ifconfig", netEpair(lc.Index)+"a", "destroy") // its network interface, if any
-	if ds := a.jailDataset(id, lc.Generation); zfsExists(ds) {
+	deletePipes(index)
+	_, _ = run("ifconfig", epair(index)+"a", "destroy")
+	_, _ = run("ifconfig", netEpair(index)+"a", "destroy") // its network interface, if any
+	return nil
+}
+
+// jailRemoved queues a removed jail's dataset and scratch for cleanup. Its dataset is
+// destroyed now if possible, otherwise later: a removed VNET jail lingers as "dying" while
+// its TCP connections time out (about a minute), keeping the dataset busy. Needs a.mu.
+func (a *Agent) jailRemoved(id string, gen int) {
+	if ds := a.jailDataset(id, gen); zfsExists(ds) {
 		a.state.Garbage = append(a.state.Garbage, ds)
 	}
-	a.releaseScratch(scratchDir(id, lc.Generation))
+	a.releaseScratch(scratchDir(id, gen))
 	a.collectGarbage()
-	return nil
 }
 
 // collectGarbage destroys the datasets of old jails that have finished dying,
@@ -646,11 +751,12 @@ func unmountScratch(dir string) error {
 	return os.Remove(dir)
 }
 
-func (a *Agent) destroyCell(id string) error {
-	if err := a.stopCell(id); err != nil {
-		return err
+// forgetCell removes what is left of a cell whose jail is gone: its files, its log socket and
+// its entry, which frees its address. Needs a.mu.
+func (a *Agent) forgetCell(id string) {
+	if a.logs != nil {
+		a.logs.removeSocket(id)
 	}
-	a.logs.removeSocket(id)
 	_ = os.RemoveAll(privateDir(id))
 	_ = os.Remove(a.confPath(id))
 	_ = os.Remove(a.fstabPath(id))
@@ -658,7 +764,6 @@ func (a *Agent) destroyCell(id string) error {
 	delete(a.state.Cells, id)
 	delete(a.reported, id)
 	a.log.Info("cell removed", "cell", id)
-	return nil
 }
 
 // processUp reports whether a cell's entrypoint process is running and has been for at
