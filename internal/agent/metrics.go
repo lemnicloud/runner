@@ -89,6 +89,18 @@ func (a *Agent) saveMetricsTargets(snap *api.WatchResponse) {
 		})
 	}
 	a.objsetIDs = ids
+	live := map[string]bool{}
+	for _, v := range snap.Volumes {
+		if v.DesiredState != "deleted" {
+			live[v.ID] = true
+		}
+	}
+	a.exportCounters.Range(func(key, value any) bool {
+		if !live[value.(*exportCounters).volume] {
+			a.exportCounters.Delete(key)
+		}
+		return true
+	})
 	for _, v := range snap.Volumes {
 		if v.DesiredState == "deleted" {
 			continue
@@ -302,6 +314,18 @@ func (a *Agent) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		receive.write(w)
 		transmit.write(w)
 	}
+
+	exportArchived := &family{"angelcloud_volume_export_archived_bytes_total", "counter", "Uncompressed file bytes volume exports archived, every attempt included.", nil}
+	exportTransmit := &family{"angelcloud_volume_export_transmit_bytes_total", "counter", "Compressed archive bytes volume exports sent and their destination acknowledged.", nil}
+	a.exportCounters.Range(func(_, v any) bool {
+		c := v.(*exportCounters)
+		labels := labelSet("namespace_id", c.namespace, "volume_id", c.volume, "destination", c.destination)
+		exportArchived.add(labels, int64(c.archived.Load()))
+		exportTransmit.add(labels, int64(c.transmit.Load()))
+		return true
+	})
+	exportArchived.write(w)
+	exportTransmit.write(w)
 
 	for _, f := range []*family{cpu, mem, read, write, repoUsed, repoQuota, rx, tx, used, snapshotUsed, liveUsed, quota, logQueueEntries, logQueueBytes, logDropped, logTruncated, logDeliveryErrors} {
 		f.write(w)

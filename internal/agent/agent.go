@@ -25,9 +25,11 @@ type Agent struct {
 	backupOnce  sync.Once
 	backupSlots chan struct{}
 	backupWork  sync.Map // backup id -> *volumeBackupWork
-	storage     *storageServer
-	cfg         *Config
-	log         *slog.Logger
+	// exportCounters are each volume's export totals since start: volume id + destination -> *exportCounters.
+	exportCounters sync.Map
+	storage        *storageServer
+	cfg            *Config
+	log            *slog.Logger
 	// The credentials registration returned.
 	creds credentials
 

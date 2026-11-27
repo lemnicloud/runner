@@ -45,10 +45,11 @@ func (a *Agent) reconcileVolumes(ctx context.Context, snap *api.WatchResponse) {
 			ds := a.volumeDataset(v.NamespaceID, v.ID)
 			if zfsExists(ds) {
 				status.Snapshots = a.reconcileVolumeSnapshots(ctx, cleanup, ds)
-				if space, err := zfsSpace(ds, 0, "used,usedbydataset,usedbysnapshots"); err == nil {
+				if space, err := zfsSpace(ds, 0, "used,usedbydataset,usedbysnapshots,logicalreferenced"); err == nil {
 					status.UsedBytes = space[ds]["used"]
 					status.LiveUsedBytes = space[ds]["usedbydataset"]
 					status.SnapshotUsedBytes = space[ds]["usedbysnapshots"]
+					status.LogicalBytes = space[ds]["logicalreferenced"]
 				} else {
 					lock.unlock(true)
 					continue
@@ -99,10 +100,11 @@ func (a *Agent) reconcileVolume(ctx context.Context, v api.Volume) {
 	}
 	if status.Status == "ready" {
 		status.Snapshots = a.reconcileVolumeSnapshots(ctx, v, ds)
-		if space, err := zfsSpace(ds, 0, "used,usedbydataset,usedbysnapshots"); err == nil {
+		if space, err := zfsSpace(ds, 0, "used,usedbydataset,usedbysnapshots,logicalreferenced"); err == nil {
 			status.UsedBytes = space[ds]["used"]
 			status.LiveUsedBytes = space[ds]["usedbydataset"]
 			status.SnapshotUsedBytes = space[ds]["usedbysnapshots"]
+			status.LogicalBytes = space[ds]["logicalreferenced"]
 		} else {
 			return
 		} // Do not replace known usage with zero on a failed measurement.

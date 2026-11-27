@@ -125,7 +125,7 @@ func statusReport(path string, body any) (*runnerv1.StatusReport, string, error)
 		if !ok {
 			return nil, "", fmt.Errorf("volume report has the wrong type")
 		}
-		rep := &runnerv1.VolumeReport{VolumeId: id, UsedBytes: status.UsedBytes, Error: status.Error, Destroyed: status.Destroyed, SnapshotUsedBytes: status.SnapshotUsedBytes, LiveUsedBytes: status.LiveUsedBytes}
+		rep := &runnerv1.VolumeReport{VolumeId: id, UsedBytes: status.UsedBytes, Error: status.Error, Destroyed: status.Destroyed, SnapshotUsedBytes: status.SnapshotUsedBytes, LiveUsedBytes: status.LiveUsedBytes, LogicalBytes: status.LogicalBytes}
 		for _, s := range status.Snapshots {
 			rep.Snapshots = append(rep.Snapshots, &runnerv1.VolumeSnapshotStatus{Id: s.ID, Status: s.Status, Error: s.Error, ReferencedBytes: s.ReferencedBytes, UniqueBytes: s.UniqueBytes, Backup: api.VolumeBackupStatusProto(s.Backup)})
 		}

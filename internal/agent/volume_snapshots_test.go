@@ -197,3 +197,14 @@ func TestVolumeBackupRejectsWrongArchiveFilename(t *testing.T) {
 		}
 	}
 }
+
+func TestVolumeBackupStatusReportsArchivedBytes(t *testing.T) {
+	a := &Agent{}
+	work := &volumeBackupWork{result: api.VolumeBackupStatus{Status: "failed"}}
+	work.archived.Store(4096)
+	a.backupWork.Store("abcdefghijklmno", work)
+	status := a.volumeBackupStatus(context.Background(), api.Volume{}, api.VolumeSnapshot{ID: "abcdefghijklmno", Backup: &api.VolumeBackup{ID: "abcdefghijklmno", ScheduleID: "abcdefghijklmno", Filename: "v.tar.zst"}}, "")
+	if status == nil || status.Status != "failed" || status.Archived != 4096 {
+		t.Fatalf("status = %+v, want the failed attempt's archived bytes", status)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"angelcloud/backend/api"
@@ -16,6 +17,29 @@ import (
 type volumeBackupWork struct {
 	sync.Mutex
 	result api.VolumeBackupStatus
+	// archived is this attempt's uncompressed file bytes, reported on every pass. Billing
+	// keeps the most any attempt reported, so a restart starting over isn't charged twice.
+	archived atomic.Int64
+}
+
+// exportCounters are one volume's export totals for /metrics. Unlike archived above,
+// they add every attempt: they describe the work done, not what is billed.
+type exportCounters struct {
+	namespace, volume, destination string
+	archived, transmit             atomic.Uint64
+}
+
+func (a *Agent) exportCounter(namespace, volume, destination string) *exportCounters {
+	c, _ := a.exportCounters.LoadOrStore(volume+"/"+destination, &exportCounters{namespace: namespace, volume: volume, destination: destination})
+	return c.(*exportCounters)
+}
+
+// backupDestinationName is the destination label on export metrics.
+func backupDestinationName(d api.BackupDestination) string {
+	if d.GoogleDrive != nil {
+		return "google_drive"
+	}
+	return "unknown"
 }
 
 // Only this small adapter knows which provider is enabled on this runner.
@@ -64,13 +88,18 @@ func (a *Agent) volumeBackupStatus(parent context.Context, v api.Volume, s api.V
 			}
 			defer snapshotLock.unlock(false)
 			result := api.VolumeBackupStatus{Status: "failed"}
+			counter := a.exportCounter(v.NamespaceID, v.ID, backupDestinationName(request.Destination))
+			progress := backup.Progress{
+				Archived: func(n int64) { work.archived.Add(n); counter.archived.Add(uint64(n)) },
+				Sent:     func(n int64) { counter.transmit.Add(uint64(n)) },
+			}
 			destination, err := backupDestination(ctx, request.Destination)
 			if err == nil {
 				var root string
 				root, err = zfsMountpoint(ds)
 				if err == nil {
 					var uploaded backup.Result
-					uploaded, err = backup.Run(ctx, filepath.Join(root, ".zfs", "snapshot", "angelcloud-"+s.ID), destination, backup.Export{ID: request.ID, Namespace: v.NamespaceID, ScheduleID: request.ScheduleID, Filename: request.Filename}, request.KeepLast)
+					uploaded, err = backup.Run(ctx, filepath.Join(root, ".zfs", "snapshot", "angelcloud-"+s.ID), destination, backup.Export{ID: request.ID, Namespace: v.NamespaceID, ScheduleID: request.ScheduleID, Filename: request.Filename}, request.KeepLast, progress)
 					var retention backup.RetentionError
 					if err == nil || errors.As(err, &retention) {
 						result.Status = "succeeded"
@@ -91,5 +120,6 @@ func (a *Agent) volumeBackupStatus(parent context.Context, v api.Volume, s api.V
 	work.Lock()
 	defer work.Unlock()
 	result := work.result
+	result.Archived = work.archived.Load()
 	return &result
 }
