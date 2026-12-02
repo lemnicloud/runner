@@ -12,6 +12,7 @@ require (
 
 require (
 	github.com/klauspost/compress v1.20.5 // indirect
+	github.com/toon-format/toon-go v1.0.1 // indirect
 	go.yaml.in/yaml/v3 v3.0.4 // indirect
 	golang.org/x/net v0.62.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect

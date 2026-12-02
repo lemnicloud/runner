@@ -109,6 +109,10 @@ func (a *Agent) reconcileCells(ctx context.Context, snap *api.WatchResponse) {
 			status.ActualState, status.Ready = "running", true
 		}
 		a.reportCell(ctx, c.cell.ID, status)
+		if !c.ready && c.cell.Port > 0 && !c.local.probing {
+			c.local.probing = true
+			go a.watchCellPort(ctx, c.cell.ID, c.ip, c.cell.Port, c.local, c.local.Generation)
+		}
 	}
 
 	// Any cell here that isn't wanted any more (stopped, deleted or moved) is removed. Removing
@@ -158,7 +162,7 @@ func (a *Agent) runCellChecks(checks []*cellCheck) {
 			defer wg.Done()
 			defer func() { <-slots }()
 			if c.cell.Port > 0 {
-				c.ready = waitHealthy(c.ip, c.cell.Port, 5*time.Second)
+				c.ready = healthy(c.ip, c.cell.Port)
 			} else {
 				c.ready = a.processUp(c.cell.ID, c.local, 3*time.Second)
 			}
@@ -779,16 +783,31 @@ func (a *Agent) processUp(id string, lc *localCell, stable time.Duration) bool {
 	return err == nil
 }
 
-func waitHealthy(ip string, port int, within time.Duration) bool {
-	deadline := time.Now().Add(within)
+// Poll outside the reconcile lock. Verify the generation before reporting a result,
+// since a stop or restart may have reused the address while the dial was outstanding.
+func (a *Agent) watchCellPort(ctx context.Context, id, ip string, port int, local *localCell, generation int) {
+	defer func() { a.mu.Lock(); local.probing = false; a.mu.Unlock() }()
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.NewTimer(resyncEvery)
+	defer deadline.Stop()
 	for {
-		if healthy(ip, port) {
-			return true
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			return
+		case <-tick.C:
 		}
-		if time.Now().After(deadline) {
-			return false
+		if !healthy(ip, port) {
+			continue
 		}
-		time.Sleep(200 * time.Millisecond)
+		a.mu.Lock()
+		if ctx.Err() == nil && a.state.Cells[id] == local && local.Generation == generation && !local.Stopping && a.reported[id].ActualState == "starting" {
+			a.reportCell(ctx, id, api.CellStatus{ActualState: "running", Ready: true, IP: ip})
+		}
+		a.mu.Unlock()
+		return
 	}
 }
 

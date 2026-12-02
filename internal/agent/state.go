@@ -20,6 +20,7 @@ type state struct {
 }
 
 type localCell struct {
+	probing    bool
 	Index      int       `json:"index"`      // picks the cell's /31 and its epair name
 	Generation int       `json:"generation"` // bumped on every start of the cell's jail
 	Service    string    `json:"service"`
