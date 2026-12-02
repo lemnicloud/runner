@@ -999,9 +999,9 @@ func (a *Agent) withVolumeRoots(usage map[string]api.RepoDisk) map[string]api.Re
 	return usage
 }
 
-// reconcileNamespaceDrops destroys the roots of namespaces that no longer exist, once they're
-// empty. A root with anything in it stays: its children have their own rules, and a volume
-// is never destroyed this way.
+// reconcileNamespaceDrops destroys the roots of namespaces that no longer exist, or have
+// nothing left on this runner, once they're empty. A root with anything in it stays: its
+// children have their own rules, and a volume is never destroyed this way.
 func (a *Agent) reconcileNamespaceDrops(snap *api.WatchResponse) {
 	inUse := map[string]bool{}
 	for _, c := range snap.Cells {
@@ -1054,7 +1054,7 @@ func (a *Agent) dropEmptyRoot(root, namespaceID string) {
 		return
 	}
 	// A root holds no files of its own. If it's somehow got some, leave it for an operator.
-	// A locked root can't be read, and with its namespace gone its key is too.
+	// A locked root can't be read, and the backend sends no key for a namespace it drops.
 	dir, err := zfsMountpoint(root)
 	switch {
 	case err == nil:
