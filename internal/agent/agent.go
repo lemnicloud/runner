@@ -122,7 +122,7 @@ func New(cfg *Config, log *slog.Logger) *Agent {
 }
 
 func (a *Agent) Run(ctx context.Context) error {
-	if err := requireResourceHiding(a.cfg.ResourceView); err != nil {
+	if _, err := requireResourceHiding(a.cfg.ResourceView); err != nil {
 		return err
 	}
 	if a.cfg.IPv6 {

@@ -1,0 +1,3 @@
+# The resource-view kernel: GENERIC built with kmod/freebsd/resource-view-*.patch.
+include	GENERIC
+ident	KKERNEL

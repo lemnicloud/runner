@@ -303,11 +303,12 @@ func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtim
 }
 
 func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.RuntimeVersion, lc *localCell) error {
-	if err := requireResourceHiding(a.cfg.ResourceView); err != nil {
+	view, err := requireResourceHiding(a.cfg.ResourceView)
+	if err != nil {
 		return err
 	}
 	rctlScript, err := jailResourceScript(jailName(cell.ID, lc.Generation+1),
-		cell.PlacedResources, a.cfg.ResourceView, &a.cpus)
+		cell.PlacedResources, view, &a.cpus)
 	if err != nil {
 		return err
 	}

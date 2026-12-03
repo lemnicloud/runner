@@ -25,8 +25,8 @@ func TestResourceViewOnHost(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Fatal("run this test as root")
 	}
-	if err := requireResourceHiding(true); err != nil {
-		t.Fatal(err)
+	if view, err := requireResourceHiding(true); err != nil || !view {
+		t.Fatalf("resource view not active: %v", err)
 	}
 	testBinary, err := os.Executable()
 	if err != nil {

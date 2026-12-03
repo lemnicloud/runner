@@ -31,6 +31,11 @@
     acr_dist_site: https://download.freebsd.org/releases
     acr_kmod_version: "5"
     acr_kmod_dir: "{{ acr_root }}/data/kmod"
+    # Jails see their own CPUs, memory and swap (docs/jail-resource-spoofing.md). Needs the
+    # patched KKERNEL that this playbook builds from kmod/freebsd and stages in a boot
+    # environment; set it in host.yaml. The runner uses the view whenever that kernel runs
+    # and carries on without it on the stock kernel, so a reboot either way needs no rerun.
+    acr_resource_view: false
 
   # angelcloud's runner: runs cells (one jail each) from the backend's desired state.
   # Copy the binary to bin/, put the pool's join token in join-token (0600) for the first
@@ -101,6 +106,28 @@
     # dynamic CPU telemetry, memory and swap information to cell and build jails while
     # leaving CPU identity, capacity, topology and time counters readable. It is
     # deliberately non-unloadable, so an update takes effect on the next reboot.
+    - name: Read active mac_angelcloud version
+      ansible.builtin.command: sysctl -n security.mac.angelcloud.version
+      register: acr_kmod_active
+      changed_when: false
+      failed_when: false
+
+    # The resource-view module only loads on KKERNEL, so a running one means KKERNEL runs.
+    # That boot environment has its own module, which the stock module build below would
+    # overwrite.
+    - name: Note whether the resource-view kernel is running
+      ansible.builtin.set_fact:
+        acr_rv_active: "{{ acr_kmod_active.rc == 0 and acr_kmod_active.stdout | trim == '5-resource-view' }}"
+
+    # rctl limits and the resource view both need resource accounting from boot.
+    - name: Enable resource accounting at boot
+      ansible.builtin.lineinfile:
+        path: /boot/loader.conf
+        create: true
+        mode: "0644"
+        regexp: '^kern\.racct\.enable='
+        line: kern.racct.enable=1
+
     - name: Read kernel release
       ansible.builtin.command: freebsd-version -k
       register: acr_kernel_release_raw
@@ -127,80 +154,83 @@
           {{ acr_kernel_release }} is not a RELEASE kernel. Install matching sources in
           /usr/src before deploying mac_angelcloud, or add a verified source archive flow.
 
-    - name: Set kernel source paths
-      ansible.builtin.set_fact:
-        acr_kmod_cache: "{{ acr_kmod_dir }}/{{ acr_kernel_release }}-{{ acr_kernel_machine }}"
-        acr_kmod_url: "{{ acr_dist_site }}/{{ acr_kernel_machine }}/{{ acr_kernel_processor }}/{{ acr_kernel_release }}"
+    - name: Build and install the stock-kernel mac_angelcloud
+      when: not (acr_rv_active | bool)
+      block:
+        - name: Set kernel source paths
+          ansible.builtin.set_fact:
+            acr_kmod_cache: "{{ acr_kmod_dir }}/{{ acr_kernel_release }}-{{ acr_kernel_machine }}"
+            acr_kmod_url: "{{ acr_dist_site }}/{{ acr_kernel_machine }}/{{ acr_kernel_processor }}/{{ acr_kernel_release }}"
 
-    - name: Create kernel module cache and build directories
-      ansible.builtin.file:
-        state: directory
-        path: "{{ item }}"
-        owner: root
-        group: wheel
-        mode: "0755"
-      loop:
-        - "{{ acr_kmod_cache }}"
-        - "{{ acr_kmod_dir }}/build"
+        - name: Create kernel module cache and build directories
+          ansible.builtin.file:
+            state: directory
+            path: "{{ item }}"
+            owner: root
+            group: wheel
+            mode: "0755"
+          loop:
+            - "{{ acr_kmod_cache }}"
+            - "{{ acr_kmod_dir }}/build"
 
-    - name: Download FreeBSD release manifest
-      ansible.builtin.get_url:
-        url: "{{ acr_kmod_url }}/MANIFEST"
-        dest: "{{ acr_kmod_cache }}/MANIFEST"
-        owner: root
-        group: wheel
-        mode: "0644"
+        - name: Download FreeBSD release manifest
+          ansible.builtin.get_url:
+            url: "{{ acr_kmod_url }}/MANIFEST"
+            dest: "{{ acr_kmod_cache }}/MANIFEST"
+            owner: root
+            group: wheel
+            mode: "0644"
 
-    - name: Read source archive checksum from manifest
-      ansible.builtin.shell: |
-        awk -F '\t' '$1 == "src.txz" && $2 ~ /^[0-9a-f]{64}$/ { print $2; exit }' \
-          {{ (acr_kmod_cache ~ '/MANIFEST') | quote }}
-      register: acr_src_checksum
-      changed_when: false
-      failed_when: acr_src_checksum.stdout | length != 64
+        - name: Read source archive checksum from manifest
+          ansible.builtin.shell: |
+            awk -F '\t' '$1 == "src.txz" && $2 ~ /^[0-9a-f]{64}$/ { print $2; exit }' \
+              {{ (acr_kmod_cache ~ '/MANIFEST') | quote }}
+          register: acr_src_checksum
+          changed_when: false
+          failed_when: acr_src_checksum.stdout | length != 64
 
-    - name: Download verified matching kernel sources
-      ansible.builtin.get_url:
-        url: "{{ acr_kmod_url }}/src.txz"
-        dest: "{{ acr_kmod_cache }}/src.txz"
-        checksum: "sha256:{{ acr_src_checksum.stdout }}"
-        owner: root
-        group: wheel
-        mode: "0644"
+        - name: Download verified matching kernel sources
+          ansible.builtin.get_url:
+            url: "{{ acr_kmod_url }}/src.txz"
+            dest: "{{ acr_kmod_cache }}/src.txz"
+            checksum: "sha256:{{ acr_src_checksum.stdout }}"
+            owner: root
+            group: wheel
+            mode: "0644"
 
-    - name: Extract kernel sources
-      ansible.builtin.command:
-        cmd: >-
-          tar -xf {{ (acr_kmod_cache ~ '/src.txz') | quote }}
-          -C {{ acr_kmod_cache | quote }} usr/src/sys
-        creates: "{{ acr_kmod_cache }}/usr/src/sys/conf/newvers.sh"
+        - name: Extract kernel sources
+          ansible.builtin.command:
+            cmd: >-
+              tar -xf {{ (acr_kmod_cache ~ '/src.txz') | quote }}
+              -C {{ acr_kmod_cache | quote }} usr/src/sys
+            creates: "{{ acr_kmod_cache }}/usr/src/sys/conf/newvers.sh"
 
-    - name: Copy mac_angelcloud source
-      ansible.builtin.copy:
-        src: "{{ playbook_dir }}/kmod/{{ item }}"
-        dest: "{{ acr_kmod_dir }}/build/{{ item }}"
-        owner: root
-        group: wheel
-        mode: "0644"
-      loop:
-        - mac_angelcloud.c
-        - Makefile
-      register: acr_kmod_source
+        - name: Copy mac_angelcloud source
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/kmod/{{ item }}"
+            dest: "{{ acr_kmod_dir }}/build/{{ item }}"
+            owner: root
+            group: wheel
+            mode: "0644"
+          loop:
+            - mac_angelcloud.c
+            - Makefile
+          register: acr_kmod_source
 
-    - name: Build mac_angelcloud
-      ansible.builtin.command:
-        cmd: >-
-          make SYSDIR={{ (acr_kmod_cache ~ '/usr/src/sys') | quote }} clean all
-        chdir: "{{ acr_kmod_dir }}/build"
+        - name: Build mac_angelcloud
+          ansible.builtin.command:
+            cmd: >-
+              make SYSDIR={{ (acr_kmod_cache ~ '/usr/src/sys') | quote }} clean all
+            chdir: "{{ acr_kmod_dir }}/build"
 
-    - name: Install mac_angelcloud
-      ansible.builtin.copy:
-        src: "{{ acr_kmod_dir }}/build/mac_angelcloud.ko"
-        dest: /boot/modules/mac_angelcloud.ko
-        remote_src: true
-        owner: root
-        group: wheel
-        mode: "0555"
+        - name: Install mac_angelcloud
+          ansible.builtin.copy:
+            src: "{{ acr_kmod_dir }}/build/mac_angelcloud.ko"
+            dest: /boot/modules/mac_angelcloud.ko
+            remote_src: true
+            owner: root
+            group: wheel
+            mode: "0555"
 
     - name: Load mac_angelcloud at boot
       ansible.builtin.lineinfile:
@@ -210,12 +240,6 @@
         regexp: '^mac_angelcloud_load='
         line: mac_angelcloud_load="YES"
 
-    - name: Read active mac_angelcloud version
-      ansible.builtin.command: sysctl -n security.mac.angelcloud.version
-      register: acr_kmod_active
-      changed_when: false
-      failed_when: false
-
     - name: Load mac_angelcloud now
       ansible.builtin.command: kldload /boot/modules/mac_angelcloud.ko
       when: acr_kmod_active.rc != 0
@@ -224,7 +248,70 @@
       ansible.builtin.command: sysctl -n security.mac.angelcloud.version
       register: acr_kmod_verified
       changed_when: false
-      failed_when: acr_kmod_verified.stdout | trim != acr_kmod_version
+      failed_when: acr_kmod_verified.stdout | trim != ('5-resource-view' if (acr_rv_active | bool) else acr_kmod_version)
+
+    # --- Resource-view kernel ---
+    # Built on this host from the pinned FreeBSD commit and kmod/freebsd's patch, then
+    # installed into a new boot environment that the next reboot tries once. A boot that
+    # fails falls back to the current environment; a good one is kept by the next run.
+    - name: Stage and activate the resource-view kernel
+      when: acr_resource_view | bool
+      block:
+        - name: Install kernel build dependencies
+          community.general.pkgng:
+            state: present
+            name:
+              - git
+
+        # The kernel comes from kmod/freebsd; freebsd-update would replace it.
+        - name: Keep freebsd-update away from the kernel
+          ansible.builtin.lineinfile:
+            path: /etc/freebsd-update.conf
+            regexp: '^Components '
+            line: Components src world
+
+        # A rootdev here overrides the pool's bootfs and boot-once flag, so the boot
+        # environment switches below would silently do nothing.
+        - name: Let the pool choose the boot environment
+          ansible.builtin.lineinfile:
+            path: /boot/efi/EFI/FreeBSD/loader.env
+            regexp: '^rootdev='
+            state: absent
+          failed_when: false
+
+        - name: Build the resource-view kernel and module into a boot environment
+          ansible.builtin.command:
+            cmd: >-
+              sh {{ (playbook_dir ~ '/kmod/freebsd/stage-kernel.sh') | quote }}
+              {{ (playbook_dir ~ '/kmod') | quote }} {{ (acr_kmod_dir ~ '/kernel') | quote }}
+          register: acr_kkernel
+          changed_when: false
+
+        - name: Read boot environments
+          ansible.builtin.command: bectl list -H
+          register: acr_bes
+          changed_when: false
+
+        - name: Note the staged and running boot environments
+          ansible.builtin.set_fact:
+            acr_kkernel_be: "{{ acr_kkernel.stdout_lines | last }}"
+            acr_running_be: "{{ (acr_bes.stdout_lines | map('split', '\t') | selectattr(1, 'search', 'N') | first)[0] }}"
+            acr_next_be: "{{ (acr_bes.stdout_lines | map('split', '\t') | selectattr(1, 'search', 'R') | first)[0] }}"
+
+        - name: Boot the staged kernel once on the next reboot
+          ansible.builtin.command: bectl activate -t {{ acr_kkernel_be | quote }}
+          when: acr_running_be != acr_kkernel_be
+
+        - name: Report the pending kernel
+          ansible.builtin.debug:
+            msg: >-
+              Reboot to run {{ acr_kkernel_be }}. If it fails to come up, the reboot after
+              that returns to {{ acr_running_be }}. Run this playbook again once it is up.
+          when: acr_running_be != acr_kkernel_be
+
+        - name: Keep the running resource-view kernel
+          ansible.builtin.command: bectl activate {{ acr_kkernel_be | quote }}
+          when: acr_running_be == acr_kkernel_be and acr_next_be != acr_kkernel_be
 
     - name: Cap the ZFS ARC
       ansible.posix.sysctl:
@@ -526,6 +613,7 @@
           storage_endpoint: "{{ acr_storage_endpoint }}"
           storage_cert: "{{ acr_storage_cert }}"
           storage_key: "{{ acr_storage_key }}"
+          resource_view: "{{ acr_resource_view | bool }}"
       notify: Restart angelcloud_runner
 
     - name: Install rc script

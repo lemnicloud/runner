@@ -176,11 +176,12 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 
 // build runs a release's build script. Output is shipped as it is written.
 func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersion, subnet string, index int, checkout, cachePath, cacheLine string, cacheEnvs map[string]string, meta buildLogMeta, limits buildLimits) error {
-	if err := requireResourceHiding(a.cfg.ResourceView); err != nil {
+	view, err := requireResourceHiding(a.cfg.ResourceView)
+	if err != nil {
 		return err
 	}
 	name := buildJailName(rel.ID)
-	rules, err := jailResourceScript(name, rel.BuildResources, a.cfg.ResourceView, &a.cpus)
+	rules, err := jailResourceScript(name, rel.BuildResources, view, &a.cpus)
 	if err != nil {
 		return err
 	}

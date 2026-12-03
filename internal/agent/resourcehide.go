@@ -17,31 +17,37 @@ const resourceViewPolicyVersion = "5-resource-view"
 // requireResourceHiding is the fail-closed boundary for tenant code. The MAC
 // policy cannot be unloaded once active, but checking at process startup and
 // again immediately before jail creation also catches incomplete host setup.
-func requireResourceHiding(resourceView bool) error {
+//
+// It reports whether jails get the resource view. With allowView, the runner
+// follows the kernel it booted: the resource-view policy (which loads only on
+// the patched kernel) turns the view on, and the stock policy leaves it off,
+// so switching boot environments needs no config change.
+func requireResourceHiding(allowView bool) (bool, error) {
 	if _, err := run("kldstat", "-q", "-m", "mac_angelcloud"); err != nil {
-		return fmt.Errorf("resource-hiding MAC policy is not loaded (run the runner Ansible playbook and reboot if requested): %w", err)
+		return false, fmt.Errorf("resource-hiding MAC policy is not loaded (run the runner Ansible playbook and reboot if requested): %w", err)
 	}
 	got, err := run("sysctl", "-n", "security.mac.angelcloud.version")
 	if err != nil {
-		return fmt.Errorf("reading resource-hiding policy version: %w", err)
+		return false, fmt.Errorf("reading resource-hiding policy version: %w", err)
 	}
-	want := resourcePolicyVersion
-	if resourceView {
-		want = resourceViewPolicyVersion
-	}
-	if got = strings.TrimSpace(got); got != want {
-		return fmt.Errorf("resource-hiding MAC policy version is %q, runner requires %q; install the matching kernel and module and reboot", got, want)
-	}
-	if resourceView {
+	switch got = strings.TrimSpace(got); {
+	case got == resourcePolicyVersion:
+		return false, nil
+	case got == resourceViewPolicyVersion && allowView:
 		racct, err := run("sysctl", "-n", "kern.racct.enable")
 		if err != nil {
-			return fmt.Errorf("reading kern.racct.enable: %w", err)
+			return false, fmt.Errorf("reading kern.racct.enable: %w", err)
 		}
 		if strings.TrimSpace(racct) != "1" {
-			return fmt.Errorf("the jail resource view requires kern.racct.enable=1 at boot")
+			return false, fmt.Errorf("the jail resource view requires kern.racct.enable=1 at boot")
 		}
+		return true, nil
+	case got == resourceViewPolicyVersion:
+		return false, fmt.Errorf("resource-hiding MAC policy version is %q; set resource_view to use it", got)
+	default:
+		return false, fmt.Errorf("resource-hiding MAC policy version is %q, runner requires %q or %q; install the matching kernel and module and reboot",
+			got, resourcePolicyVersion, resourceViewPolicyVersion)
 	}
-	return nil
 }
 
 // jailResourceScript runs on the host before exec.start for both jail types. With the
