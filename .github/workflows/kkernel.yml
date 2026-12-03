@@ -84,8 +84,9 @@ jobs:
         with:
           release: ${{ env.RELEASE }}
           usesh: true
-          cpu: 4
-          mem: 12288
+          # Standard runners for private repositories have 2 vCPUs and about 7 GB of RAM.
+          cpu: 2
+          mem: 5120
           envs: FREEBSD_COMMIT STAMP KEEP
           prepare: pkg install -y git
           run: |
