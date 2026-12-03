@@ -21,7 +21,7 @@ func TestResourceHidingOnHost(t *testing.T) {
 	if out, err := exec.Command("id", "-u").Output(); err != nil || strings.TrimSpace(string(out)) != "0" {
 		t.Fatal("run this test as root")
 	}
-	if err := requireResourceHiding(); err != nil {
+	if err := requireResourceHiding(false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -99,7 +99,7 @@ func TestDiskVisibilityOnHost(t *testing.T) {
 	if out, err := exec.Command("id", "-u").Output(); err != nil || strings.TrimSpace(string(out)) != "0" {
 		t.Fatal("run this test as root")
 	}
-	if err := requireResourceHiding(); err != nil {
+	if err := requireResourceHiding(false); err != nil {
 		t.Fatal(err)
 	}
 

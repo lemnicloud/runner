@@ -176,10 +176,14 @@ func (a *Agent) startBuild(ctx context.Context, snap *api.WatchResponse, rel api
 
 // build runs a release's build script. Output is shipped as it is written.
 func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersion, subnet string, index int, checkout, cachePath, cacheLine string, cacheEnvs map[string]string, meta buildLogMeta, limits buildLimits) error {
-	if err := requireResourceHiding(); err != nil {
+	if err := requireResourceHiding(a.cfg.ResourceView); err != nil {
 		return err
 	}
 	name := buildJailName(rel.ID)
+	rules, err := jailResourceScript(name, rel.BuildResources, a.cfg.ResourceView, &a.cpus)
+	if err != nil {
+		return err
+	}
 	_, template := a.templateDataset(rv)
 	ds := a.buildDataset(rel.ID)
 	if zfsExists(ds) {
@@ -239,11 +243,7 @@ func (a *Agent) build(ctx context.Context, rel api.Release, rv api.RuntimeVersio
 	if err := os.WriteFile(fstab, []byte(buildFstab(checkout, cachePath, root, dir)), 0o600); err != nil {
 		return err
 	}
-	var rules strings.Builder
-	for _, r := range rctlRules(rel.BuildResources) {
-		fmt.Fprintf(&rules, "rctl -a jail:%s:%s\n", name, r)
-	}
-	if err := os.WriteFile(rctl, []byte(rules.String()), 0o700); err != nil {
+	if err := os.WriteFile(rctl, []byte(rules), 0o700); err != nil {
 		return err
 	}
 	if err := os.WriteFile(conf, []byte(fmt.Sprintf(`%s {
@@ -344,6 +344,7 @@ func (a *Agent) teardownBuild(releaseID string, index int) string {
 		}
 	}
 	_, _ = run("rctl", "-r", "jail:"+name)
+	a.cpus.settle(name)
 	_, _ = run("pfctl", "-a", "angel/"+name, "-F", "rules")
 	deletePipes(index)
 	_, _ = run("ifconfig", epair(index)+"a", "destroy")

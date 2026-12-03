@@ -1,0 +1,702 @@
+--- a/sys/kern/kern_sysctl.c
++++ b/sys/kern/kern_sysctl.c
+@@ -175,10 +175,20 @@
+ 	SYSCTL_WUNLOCK();
+ }
+ 
++static uintptr_t jail_read_handler;
++
++void
++sysctl_register_jail_read(sysctl_jail_read_t *handler)
++{
++	if (!atomic_cmpset_rel_ptr(&jail_read_handler, 0, (uintptr_t)handler))
++		panic("duplicate jail sysctl read provider");
++}
++
+ static int
+ sysctl_root_handler_locked(struct sysctl_oid *oid, void *arg1, intmax_t arg2,
+     struct sysctl_req *req, struct rm_priotracker *tracker)
+ {
++	sysctl_jail_read_t *handler;
+ 	int error;
+ 
+ 	if (oid->oid_kind & CTLFLAG_DYN)
+@@ -196,7 +206,16 @@
+ 	if ((oid->oid_kind & CTLFLAG_NEEDGIANT) ||
+ 	    (!(oid->oid_kind & CTLFLAG_MPSAFE)))
+ 		mtx_lock(&Giant);
+-	error = oid->oid_handler(oid, arg1, arg2, req);
++	error = EOPNOTSUPP;
++	if (tracker != NULL && (oid->oid_kind & CTLFLAG_DYN) == 0 &&
++	    req->newptr == NULL && jailed(req->td->td_ucred)) {
++		handler = (sysctl_jail_read_t *)atomic_load_acq_ptr(
++		    &jail_read_handler);
++		if (handler != NULL)
++			error = handler(oid, arg1, arg2, req);
++	}
++	if (error == EOPNOTSUPP)
++		error = oid->oid_handler(oid, arg1, arg2, req);
+ 	if ((oid->oid_kind & CTLFLAG_NEEDGIANT) ||
+ 	    (!(oid->oid_kind & CTLFLAG_MPSAFE)))
+ 		mtx_unlock(&Giant);
+--- a/sys/kern/kern_rctl.c
++++ b/sys/kern/kern_rctl.c
+@@ -1581,6 +1581,37 @@
+ 	return (error);
+ }
+ 
++/*
++ * Return the tightest jail-wide RSS kill threshold with a snapshot of its
++ * usage. The caller's prison reference keeps the accounting subject alive.
++ */
++bool
++rctl_jail_memory(const struct prison_racct *prr, uint64_t *limit, uint64_t *used)
++{
++	const struct rctl_rule_link *link;
++	const struct rctl_rule *rule;
++	uint64_t ceiling;
++
++	if (!racct_enable || prr == NULL)
++		return (false);
++	ceiling = UINT64_MAX;
++	RACCT_LOCK();
++	LIST_FOREACH(link, &prr->prr_racct->r_rule_links, rrl_next) {
++		rule = link->rrl_rule;
++		if (rule->rr_subject_type == RCTL_SUBJECT_TYPE_JAIL &&
++		    rule->rr_subject.rs_prison_racct == prr &&
++		    rule->rr_per == RCTL_SUBJECT_TYPE_JAIL &&
++		    rule->rr_resource == RACCT_RSS &&
++		    rule->rr_action == RCTL_ACTION_SIGKILL &&
++		    rule->rr_amount >= 0)
++			ceiling = MIN(ceiling, (uint64_t)rule->rr_amount);
++	}
++	*used = MAX(prr->prr_racct->r_resources[RACCT_RSS], 0);
++	RACCT_UNLOCK();
++	*limit = ceiling;
++	return (ceiling != UINT64_MAX);
++}
++
+ static struct sbuf *
+ rctl_racct_to_sbuf(struct racct *racct, int sloppy)
+ {
+--- a/sys/kern/kern_cpuset.c
++++ b/sys/kern/kern_cpuset.c
+@@ -1707,9 +1707,81 @@
+ 	td->td_cpuset = cpuset_ref(cpuset_kernel);
+ 	thread_unlock(td);
+ 	cpuset_rel(set);
++}
++
++void
++cpuset_jail_mask(const struct prison *pr, cpuset_t *mask)
++{
++	mtx_lock_spin(&cpuset_lock);
++	CPU_COPY(&pr->pr_cpuset->cs_mask, mask);
++	mtx_unlock_spin(&cpuset_lock);
+ }
+ 
+ /*
++ * Jail CPU-time rows are indexed by host CPU and read through the jail's
++ * current mask.  Freeze the mask once a process runs so the guest's logical
++ * CPUs keep their host CPUs and their counters stay monotonic.
++ */
++void
++cpuset_jail_seal(struct prison *pr)
++{
++	mtx_lock_spin(&cpuset_lock);
++	pr->pr_cpuset->cs_flags |= CPU_SET_RDONLY;
++	mtx_unlock_spin(&cpuset_lock);
++}
++
++int
++cpuset_jail_cpu_count(const struct prison *pr)
++{
++	cpuset_t mask;
++
++	cpuset_jail_mask(pr, &mask);
++	return (CPU_COUNT(&mask));
++}
++
++int
++cpuset_jail_cpu_id(const struct prison *pr, int host_id)
++{
++	cpuset_t mask;
++	int host, guest;
++
++	if (pr->pr_resources == NULL || host_id == NOCPU)
++		return (host_id);
++	cpuset_jail_mask(pr, &mask);
++	for (host = 0, guest = 0; host < CPU_SETSIZE; host++) {
++		if (!CPU_ISSET(host, &mask))
++			continue;
++		if (host == host_id)
++			return (guest);
++		guest++;
++	}
++	return (NOCPU);
++}
++
++static int
++cpuset_jail_translate(const struct prison *pr, cpuset_t *mask, bool to_host)
++{
++	cpuset_t allowed, translated;
++	int host, guest;
++
++	if (pr->pr_resources == NULL)
++		return (0);
++	cpuset_jail_mask(pr, &allowed);
++	if (to_host && CPU_FLS(mask) > CPU_COUNT(&allowed))
++		return (EINVAL);
++	CPU_ZERO(&translated);
++	for (host = 0, guest = 0; host < CPU_FLS(&allowed); host++) {
++		if (!CPU_ISSET(host, &allowed))
++			continue;
++		if (CPU_ISSET(to_host ? guest : host, mask))
++			CPU_SET(to_host ? host : guest, &translated);
++		guest++;
++	}
++	CPU_COPY(&translated, mask);
++	return (0);
++}
++
++/*
+  * Create a cpuset, which would be cpuset_create() but
+  * mark the new 'set' as root.
+  *
+@@ -2083,8 +2155,13 @@
+ 
+ 	mask = malloc(sizeof(cpuset_t), M_TEMP, M_WAITOK | M_ZERO);
+ 	size = min(cpusetsize, sizeof(cpuset_t));
+-	error = kern_cpuset_getaffinity(td, level, which, id, size, mask);
++	error = kern_cpuset_getaffinity(td, level, which, id, sizeof(*mask), mask);
+ 	if (error == 0) {
++		cpuset_jail_translate(td->td_ucred->cr_prison, mask, false);
++		if (size < howmany(CPU_FLS(mask), NBBY)) {
++			error = ERANGE;
++			goto out;
++		}
+ 		error = cb->cpuset_copyout(mask, maskp, size);
+ 		if (error != 0)
+ 			goto out;
+@@ -2255,7 +2332,9 @@
+ 			cp++;
+ 		}
+ 	}
+-	error = kern_cpuset_setaffinity(td, level, which, id, mask);
++	error = cpuset_jail_translate(td->td_ucred->cr_prison, mask, true);
++	if (error == 0)
++		error = kern_cpuset_setaffinity(td, level, which, id, mask);
+ 
+ out:
+ 	free(mask, M_TEMP);
+--- a/sys/kern/kern_jail.c
++++ b/sys/kern/kern_jail.c
+@@ -45,6 +45,10 @@
+ #include <sys/osd.h>
+ #include <sys/priv.h>
+ #include <sys/proc.h>
++#include <sys/cpuset.h>
++#include <sys/resource.h>
++#include <sys/seqc.h>
++#include <sys/smp.h>
+ #include <sys/epoch.h>
+ #include <sys/event.h>
+ #include <sys/taskqueue.h>
+@@ -85,7 +89,186 @@
+ MALLOC_DEFINE(M_PRISON, "prison", "Prison structures");
+ #ifdef RACCT
+ static MALLOC_DEFINE(M_PRISON_RACCT, "prison_racct", "Prison racct structures");
++#endif
++
++struct prison_cpu_ticks {
++	uint64_t start;
++	uint64_t busy[CPUSTATES];
++};
++
++struct prison_resources {
++	struct loadavg load;
++	uint64_t runnable;
++	struct prison_cpu_ticks cpu[];
++};
++
++/* statclock writes one slot on its own CPU. Readers need a coherent
++ * snapshot of elapsed and busy ticks to compute nondecreasing idle time. */
++static struct {
++	seqc_t seq;
++	uint64_t elapsed;
++} prison_cpu_clock[MAXCPU];
++
++static uintptr_t prison_resource_match;
++
++void
++prison_resource_register(bool (*match)(const char *))
++{
++	if (!atomic_cmpset_rel_ptr(&prison_resource_match, 0, (uintptr_t)match))
++		panic("duplicate jail resource provider");
++}
++
++static void
++prison_resource_create(struct prison *pr)
++{
++	bool (*match)(const char *);
++	struct prison_resources *resources;
++	int cpu;
++
++	match = (bool (*)(const char *))atomic_load_acq_ptr(&prison_resource_match);
++	if (match == NULL || !match(pr->pr_name))
++		return;
++	resources = malloc(sizeof(*resources) +
++	    (mp_maxid + 1) * sizeof(resources->cpu[0]), M_PRISON,
++	    M_WAITOK | M_ZERO);
++	resources->load.fscale = FSCALE;
++	for (cpu = 0; cpu <= mp_maxid; cpu++)
++		resources->cpu[cpu].start =
++		    atomic_load_64(&prison_cpu_clock[cpu].elapsed);
++	pr->pr_resources = resources;
++}
++
++void
++prison_resource_clock(struct ucred *cred, int state, int count)
++{
++	struct prison *pr;
++	int cpu;
++
++	if (atomic_load_acq_ptr(&prison_resource_match) == 0 || cred == NULL)
++		return;
++	pr = cred->cr_prison;
++
++	cpu = PCPU_GET(cpuid);
++	seqc_write_begin(&prison_cpu_clock[cpu].seq);
++	prison_cpu_clock[cpu].elapsed += count;
++	if (pr->pr_resources != NULL && state != CP_IDLE && state != CP_INTR)
++		pr->pr_resources->cpu[cpu].busy[state] += count;
++	seqc_write_end(&prison_cpu_clock[cpu].seq);
++}
++
++int
++prison_resource_cputime(struct prison *pr, bool each, struct sysctl_req *req)
++{
++	cpuset_t mask;
++	struct prison_cpu_ticks *ticks;
++	uint64_t elapsed, used;
++	long row[CPUSTATES], total[CPUSTATES] = {0};
++#ifdef SCTL_MASK32
++	unsigned int compat[CPUSTATES];
++#endif
++	seqc_t seq;
++	int cpu, maxcpu, i, error;
++
++	cpuset_jail_mask(pr, &mask);
++	maxcpu = CPU_FLS(&mask) - 1;
++	for (cpu = 0; cpu <= maxcpu; cpu++) {
++		if (!CPU_ISSET(cpu, &mask))
++			continue;
++		ticks = &pr->pr_resources->cpu[cpu];
++		do {
++			seq = seqc_read(&prison_cpu_clock[cpu].seq);
++			elapsed = prison_cpu_clock[cpu].elapsed - ticks->start;
++			used = 0;
++			for (i = 0; i < CP_IDLE; i++) {
++				row[i] = ticks->busy[i];
++				used += row[i];
++			}
++		} while (!seqc_consistent(&prison_cpu_clock[cpu].seq, seq));
++		/* Count one initial idle tick so top recognizes a fresh CPU. */
++		row[CP_IDLE] = elapsed - used + 1;
++		if (!each) {
++			for (i = 0; i < CPUSTATES; i++)
++				total[i] += row[i];
++			continue;
++		}
++#ifdef SCTL_MASK32
++		if (req->flags & SCTL_MASK32) {
++			for (i = 0; i < CPUSTATES; i++)
++				compat[i] = row[i];
++			error = SYSCTL_OUT(req, compat, sizeof(compat));
++		} else
+ #endif
++			error = SYSCTL_OUT(req, row, sizeof(row));
++		if (error)
++			return (error);
++	}
++	if (each)
++		return (0);
++#ifdef SCTL_MASK32
++	if (req->flags & SCTL_MASK32) {
++		for (i = 0; i < CPUSTATES; i++)
++			compat[i] = total[i];
++		return (SYSCTL_OUT(req, compat, sizeof(compat)));
++	}
++#endif
++	return (SYSCTL_OUT(req, total, sizeof(total)));
++}
++
++void
++prison_resource_load_sample(void *arg __unused, int pending __unused)
++{
++	static const unsigned decay[] = {0.9200444146 * FSCALE,
++	    0.9834714538 * FSCALE, 0.9944598480 * FSCALE};
++	struct prison_resources *resources;
++	struct prison *pr;
++	struct proc *p;
++	struct thread *td;
++	int i;
++
++	if (atomic_load_acq_ptr(&prison_resource_match) == 0)
++		return;
++	sx_slock(&allproc_lock);
++	FOREACH_PROC_IN_SYSTEM(p) {
++		PROC_LOCK(p);
++		resources = p->p_state == PRS_NORMAL ?
++		    p->p_ucred->cr_prison->pr_resources : NULL;
++		if (resources != NULL) {
++			FOREACH_THREAD_IN_PROC(p, td) {
++				thread_lock(td);
++				if (TD_IS_RUNNING(td) || TD_ON_RUNQ(td) ||
++				    (p->p_throttled == -1 && TD_IS_SLEEPING(td) &&
++				    td->td_wchan == p->p_racct))
++					resources->runnable++;
++				thread_unlock(td);
++			}
++		}
++		PROC_UNLOCK(p);
++	}
++	sx_sunlock(&allproc_lock);
++	sx_slock(&allprison_lock);
++	TAILQ_FOREACH(pr, &allprison, pr_list) {
++		resources = pr->pr_resources;
++		if (resources == NULL)
++			continue;
++		prison_lock(pr);
++		for (i = 0; i < nitems(decay); i++)
++			resources->load.ldavg[i] =
++			    ((uint64_t)decay[i] * resources->load.ldavg[i] +
++			    resources->runnable * FSCALE * (FSCALE - decay[i])) >>
++			    FSHIFT;
++		resources->runnable = 0;
++		prison_unlock(pr);
++	}
++	sx_sunlock(&allprison_lock);
++}
++
++void
++prison_resource_load(struct prison *pr, struct loadavg *load)
++{
++	prison_lock(pr);
++	*load = pr->pr_resources->load;
++	prison_unlock(pr);
++}
+ 
+ /* Keep struct prison prison0 and some code in kern_jail_set() readable. */
+ #ifdef INET
+@@ -2232,6 +2415,7 @@
+ 	 */
+ 	if (created) {
+ 		sx_assert(&allprison_lock, SX_XLOCKED);
++		prison_resource_create(pr);
+ 		prison_knote(ppr, NOTE_JAIL_CHILD | pr->pr_id);
+ 		mtx_lock(&pr->pr_mtx);
+ 		drflags |= PD_LOCKED;
+@@ -3038,6 +3222,8 @@
+ 	error = cpuset_setproc_update_set(p, pr->pr_cpuset);
+ 	if (error)
+ 		goto e_revert_osd;
++	if (pr->pr_resources != NULL)
++		cpuset_jail_seal(pr);
+ 
+ 	vn_lock(pr->pr_root, LK_EXCLUSIVE | LK_RETRY);
+ 	if ((error = change_dir(pr->pr_root, td)) != 0)
+@@ -3611,6 +3797,7 @@
+ 			prison_racct_detach(rpr);
+ #endif
+ 		TAILQ_REMOVE(&freeprison, rpr, pr_list);
++		free(rpr->pr_resources, M_PRISON);
+ 		free(rpr, M_PRISON);
+ 	}
+ }
+@@ -4112,6 +4299,24 @@
+ 	if (sp->f_mntonname[len] != '\0' && sp->f_mntonname[len] != '/')
+ 		return (ENOENT);
+ 	return (0);
++}
++
++bool
++prison_resource_image_mount(struct prison *pr, struct mount *mp)
++{
++	const char *mountpoint;
++	size_t len;
++
++	if (pr->pr_resources == NULL || pr->pr_enforce_statfs == 0 ||
++	    (mp->mnt_flag & MNT_RDONLY) == 0)
++		return (false);
++	len = strlen(pr->pr_path);
++	if (len <= 1)
++		return (false);
++	mountpoint = mp->mnt_stat.f_mntonname;
++	return (strncmp(mountpoint, pr->pr_path, len) == 0 &&
++	    (mountpoint[len] == '\0' ||
++	    strcmp(mountpoint + len, "/srv") == 0));
+ }
+ 
+ void
+@@ -4133,6 +4338,15 @@
+ 	}
+ 	if (pr->pr_enforce_statfs > 1)
+ 		bzero(&sp->f_fsid, sizeof(sp->f_fsid));
++	if (prison_resource_image_mount(pr, mp)) {
++		/* Only the image's occupied space belongs to this mount. */
++		sp->f_blocks -= MIN(sp->f_blocks, sp->f_bfree);
++		sp->f_files -= MIN(sp->f_files, sp->f_ffree);
++		sp->f_bfree = sp->f_bavail = sp->f_ffree = 0;
++		bzero(sp->f_mntfromname, sizeof(sp->f_mntfromname));
++		strlcpy(sp->f_mntfromname, pr->pr_root->v_mount == mp ?
++		    "root" : "release", sizeof(sp->f_mntfromname));
++	}
+ 	if (pr->pr_root->v_mount == mp) {
+ 		/*
+ 		 * Clear current buffer data, so we are sure nothing from
+--- a/sys/kern/kern_clock.c
++++ b/sys/kern/kern_clock.c
+@@ -47,6 +47,7 @@
+ #include <sys/epoch.h>
+ #include <sys/eventhandler.h>
+ #include <sys/gtaskqueue.h>
++#include <sys/jail.h>
+ #include <sys/kdb.h>
+ #include <sys/kernel.h>
+ #include <sys/kthread.h>
+@@ -690,6 +691,7 @@
+ 	struct proc *p;
+ 	long rss;
+ 	long *cp_time;
++	int state;
+ 	uint64_t runtime, new_switchtime;
+ 
+ 	td = curthread;
+@@ -702,9 +704,9 @@
+ 		 */
+ 		td->td_uticks += cnt;
+ 		if (p->p_nice > NZERO)
+-			cp_time[CP_NICE] += cnt;
++			state = CP_NICE;
+ 		else
+-			cp_time[CP_USER] += cnt;
++			state = CP_USER;
+ 	} else {
+ 		/*
+ 		 * Came from kernel mode, so we were:
+@@ -721,17 +723,20 @@
+ 		if ((td->td_pflags & TDP_ITHREAD) ||
+ 		    td->td_intr_nesting_level >= 2) {
+ 			td->td_iticks += cnt;
+-			cp_time[CP_INTR] += cnt;
++			state = CP_INTR;
+ 		} else {
+ 			td->td_pticks += cnt;
+ 			td->td_sticks += cnt;
+ 			if (!TD_IS_IDLETHREAD(td))
+-				cp_time[CP_SYS] += cnt;
++				state = CP_SYS;
+ 			else
+-				cp_time[CP_IDLE] += cnt;
++				state = CP_IDLE;
+ 		}
+ 	}
+ 
++	cp_time[state] += cnt;
++	prison_resource_clock(td->td_ucred, state, cnt);
++
+ 	/* Update resource usage integrals and maximums. */
+ 	MPASS(p->p_vmspace != NULL);
+ 	vm = p->p_vmspace;
+--- a/sys/kern/kern_synch.c
++++ b/sys/kern/kern_synch.c
+@@ -43,6 +43,9 @@
+ #include <sys/blockcount.h>
+ #include <sys/condvar.h>
+ #include <sys/kdb.h>
++#include <sys/cpuset.h>
++#include <sys/jail.h>
++#include <sys/taskqueue.h>
+ #include <sys/kernel.h>
+ #include <sys/ktr.h>
+ #include <sys/ktrace.h>
+@@ -75,6 +78,7 @@
+ int	hogticks;
+ static const char pause_wchan[MAXCPU];
+ 
++static struct task prison_load_task;
+ static struct callout loadav_callout;
+ 
+ struct loadavg averunnable =
+@@ -579,6 +583,8 @@
+ 	uint64_t nrun;
+ 	struct loadavg *avg;
+ 
++	if (taskqueue_thread != NULL)
++		taskqueue_enqueue(taskqueue_thread, &prison_load_task);
+ 	nrun = (uint64_t)sched_load();
+ 	avg = &averunnable;
+ 
+@@ -615,6 +621,7 @@
+ static void
+ synch_setup(void *dummy __unused)
+ {
++	TASK_INIT(&prison_load_task, 0, prison_resource_load_sample, NULL);
+ 	callout_init(&loadav_callout, 1);
+ 	ast_register(TDA_SCHED, ASTR_ASTF_REQUIRED, 0, ast_scheduler);
+ 
+@@ -671,6 +678,7 @@
+ int
+ sys_sched_getcpu(struct thread *td, struct sched_getcpu_args *uap)
+ {
+-	td->td_retval[0] = td->td_oncpu;
++	td->td_retval[0] = cpuset_jail_cpu_id(td->td_ucred->cr_prison,
++	    td->td_oncpu);
+ 	return (0);
+ }
+--- a/sys/kern/kern_proc.c
++++ b/sys/kern/kern_proc.c
+@@ -36,6 +36,7 @@
+ #include "opt_stack.h"
+ 
+ #include <sys/param.h>
++#include <sys/cpuset.h>
+ #include <sys/systm.h>
+ #include <sys/bitstring.h>
+ #include <sys/conf.h>
+@@ -1543,6 +1544,22 @@
+ 	return (size);
+ }
+ 
++static void
++kinfo_jail_cpu_ids(struct kinfo_proc *ki)
++{
++	struct prison *pr;
++
++	pr = curthread->td_ucred->cr_prison;
++	if (pr->pr_resources == NULL)
++		return;
++	ki->ki_lastcpu = cpuset_jail_cpu_id(pr, ki->ki_lastcpu);
++	ki->ki_oncpu = cpuset_jail_cpu_id(pr, ki->ki_oncpu);
++	ki->ki_lastcpu_old = ki->ki_lastcpu == NOCPU ? NOCPU_OLD :
++	    MIN(ki->ki_lastcpu, MAXCPU_OLD);
++	ki->ki_oncpu_old = ki->ki_oncpu == NOCPU ? NOCPU_OLD :
++	    MIN(ki->ki_oncpu, MAXCPU_OLD);
++}
++
+ int
+ kern_proc_out(struct proc *p, struct sbuf *sb, int flags)
+ {
+@@ -1559,6 +1576,7 @@
+ 	error = 0;
+ 	fill_kinfo_proc(p, &ki);
+ 	if ((flags & KERN_PROC_NOTHREADS) != 0) {
++		kinfo_jail_cpu_ids(&ki);
+ #ifdef COMPAT_FREEBSD32
+ 		if ((flags & KERN_PROC_MASK32) != 0) {
+ 			freebsd32_kinfo_proc_out(&ki, &ki32);
+@@ -1571,6 +1589,7 @@
+ 	} else {
+ 		FOREACH_THREAD_IN_PROC(p, td) {
+ 			fill_kinfo_thread(td, &ki, 1);
++			kinfo_jail_cpu_ids(&ki);
+ #ifdef COMPAT_FREEBSD32
+ 			if ((flags & KERN_PROC_MASK32) != 0) {
+ 				freebsd32_kinfo_proc_out(&ki, &ki32);
+--- a/sys/kern/imgact_elf.c
++++ b/sys/kern/imgact_elf.c
+@@ -39,6 +39,7 @@
+ #include <sys/exec.h>
+ #include <sys/fcntl.h>
+ #include <sys/imgact.h>
++#include <sys/cpuset.h>
+ #include <sys/imgact_elf.h>
+ #include <sys/jail.h>
+ #include <sys/kernel.h>
+@@ -1477,7 +1478,9 @@
+ 		AUXARGS_ENTRY_PTR(pos, AT_CANARY, imgp->canary);
+ 		AUXARGS_ENTRY(pos, AT_CANARYLEN, imgp->canarylen);
+ 	}
+-	AUXARGS_ENTRY(pos, AT_NCPUS, mp_ncpus);
++	AUXARGS_ENTRY(pos, AT_NCPUS,
++	    imgp->proc->p_ucred->cr_prison->pr_resources != NULL ?
++	    cpuset_jail_cpu_count(imgp->proc->p_ucred->cr_prison) : mp_ncpus);
+ 	if (imgp->pagesizes != 0) {
+ 		AUXARGS_ENTRY_PTR(pos, AT_PAGESIZES, imgp->pagesizes);
+ 		AUXARGS_ENTRY(pos, AT_PAGESIZESLEN, imgp->pagesizeslen);
+--- a/sys/sys/rctl.h
++++ b/sys/sys/rctl.h
+@@ -142,6 +142,8 @@
+ int	rctl_enforce(struct proc *p, int resource, uint64_t amount);
+ void	rctl_throttle_decay(struct racct *racct, int resource);
+ int64_t	rctl_pcpu_available(const struct proc *p);
++bool	rctl_jail_memory(const struct prison_racct *prr, uint64_t *limit,
++	    uint64_t *used);
+ uint64_t rctl_get_limit(struct proc *p, int resource);
+ uint64_t rctl_get_available(struct proc *p, int resource);
+ const char *rctl_resource_name(int resource);
+--- a/sys/sys/sysctl.h
++++ b/sys/sys/sysctl.h
+@@ -218,6 +218,10 @@
+ #define	SYSCTL_IN(r, p, l)	(r->newfunc)(r, p, l)
+ #define	SYSCTL_OUT(r, p, l)	(r->oldfunc)(r, p, l)
+ #define	SYSCTL_OUT_STR(r, p)	(r->oldfunc)(r, p, strlen(p) + 1)
++
++/* Optional, permanent jail read provider. EOPNOTSUPP leaves the OID alone. */
++typedef int sysctl_jail_read_t(SYSCTL_HANDLER_ARGS);
++void sysctl_register_jail_read(sysctl_jail_read_t *handler);
+ 
+ int sysctl_handle_bool(SYSCTL_HANDLER_ARGS);
+ int sysctl_handle_8(SYSCTL_HANDLER_ARGS);
+--- a/sys/sys/cpuset.h
++++ b/sys/sys/cpuset.h
+@@ -170,6 +170,10 @@
+ int	cpuset_setthread(lwpid_t id, cpuset_t *);
+ int	cpuset_setithread(lwpid_t id, int cpu);
+ int	cpuset_create_root(struct prison *, struct cpuset **);
++void	cpuset_jail_mask(const struct prison *, cpuset_t *);
++void	cpuset_jail_seal(struct prison *);
++int	cpuset_jail_cpu_id(const struct prison *, int);
++int	cpuset_jail_cpu_count(const struct prison *);
+ int	cpuset_setproc_update_set(struct proc *, struct cpuset *);
+ int	cpuset_which(cpuwhich_t, id_t, struct proc **,
+ 	    struct thread **, struct cpuset **);
+--- a/sys/sys/jail.h
++++ b/sys/sys/jail.h
+@@ -153,6 +153,7 @@
+ struct jaildesc;
+ struct knlist;
+ struct racct;
++struct prison_resources;
+ struct prison_racct;
+ 
+ typedef enum {
+@@ -217,6 +218,7 @@
+ 	char		 pr_domainname[MAXHOSTNAMELEN];	/* (p) jail domainname */
+ 	char		 pr_hostuuid[HOSTUUIDLEN];	/* (p) jail hostuuid */
+ 	char		 pr_osrelease[OSRELEASELEN];	/* (c) kern.osrelease value */
++	struct prison_resources *pr_resources;		/* (c) local statistics */
+ };
+ 
+ struct prison_racct {
+@@ -396,6 +398,19 @@
+ extern struct	prison prison0;
+ 
+ TAILQ_HEAD(prisonlist, prison);
++struct loadavg;
++struct mount;
++
++struct ucred;
++
++struct sysctl_req;
++void prison_resource_register(bool (*match)(const char *));
++void prison_resource_clock(struct ucred *, int, int);
++void prison_resource_load_sample(void *arg, int pending);
++void prison_resource_load(struct prison *, struct loadavg *);
++int prison_resource_cputime(struct prison *, bool, struct sysctl_req *);
++bool prison_resource_image_mount(struct prison *, struct mount *);
++
+ extern struct	prisonlist allprison;
+ extern struct	sx allprison_lock;
+ 

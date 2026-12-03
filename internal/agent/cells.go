@@ -303,9 +303,15 @@ func (a *Agent) ensureCell(snap *api.WatchResponse, cell api.Cell, rv api.Runtim
 }
 
 func (a *Agent) startCell(snap *api.WatchResponse, cell api.Cell, rv api.RuntimeVersion, lc *localCell) error {
-	if err := requireResourceHiding(); err != nil {
+	if err := requireResourceHiding(a.cfg.ResourceView); err != nil {
 		return err
 	}
+	rctlScript, err := jailResourceScript(jailName(cell.ID, lc.Generation+1),
+		cell.PlacedResources, a.cfg.ResourceView, &a.cpus)
+	if err != nil {
+		return err
+	}
+	defer a.cpus.settle(jailName(cell.ID, lc.Generation+1))
 	lc.Generation++
 	id, name := cell.ID, jailName(cell.ID, lc.Generation)
 	ep := epair(lc.Index)
@@ -389,12 +395,8 @@ while kill -0 "$pid" 2>/dev/null && [ $i -lt 25 ]; do sleep 1; i=$((i + 1)); don
 		return err
 	}
 
-	var rctlScript strings.Builder
-	for _, r := range rctlRules(cell.PlacedResources) {
-		fmt.Fprintf(&rctlScript, "rctl -a jail:%s:%s\n", name, r)
-	}
 	rctlPath := filepath.Join(filepath.Dir(a.confPath(id)), id+".rctl")
-	if err := os.WriteFile(rctlPath, []byte(rctlScript.String()), 0o700); err != nil {
+	if err := os.WriteFile(rctlPath, []byte(rctlScript), 0o700); err != nil {
 		return err
 	}
 
