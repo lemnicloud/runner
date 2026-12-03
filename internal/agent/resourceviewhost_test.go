@@ -112,9 +112,8 @@ func TestResourceViewOnHost(t *testing.T) {
 	if _, err := run("cpuset", "-l", "0", "-j", build); err == nil {
 		t.Error("changed the CPUs of a jail that has run a process")
 	}
-	// A restarted runner reads the running jails back: the cell holds a full share of
-	// each CPU and the half-CPU build adds to one of them, so the next half CPU goes to
-	// the other.
+	// A restarted runner reads the running jails back. CPU 0 is left to interrupts, and
+	// beyond two CPUs the next half CPU avoids the one the half-CPU build holds.
 	out, err := run("cpuset", "-g", "-j", build)
 	if err != nil {
 		t.Fatal(err)
@@ -123,13 +122,21 @@ func TestResourceViewOnHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	out, err = run("cpuset", "-g", "-s", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostCPUs, err := parseCPUMask(out)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var restarted cpuPlacer
 	next, err := restarted.place(fmt.Sprintf("bnext%d", pid), 0.5)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(next) != 1 || slices.Contains(buildCPUs, next[0]) {
-		t.Errorf("next half CPU placed on %v, build holds %v", next, buildCPUs)
+	if len(next) != 1 || next[0] == 0 || (len(hostCPUs) > 2 && slices.Contains(buildCPUs, next[0])) {
+		t.Errorf("next half CPU placed on %v, build holds %v of %v", next, buildCPUs, hostCPUs)
 	}
 
 	incomplete := fmt.Sprintf("bempty%d", pid)

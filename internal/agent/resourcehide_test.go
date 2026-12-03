@@ -39,4 +39,26 @@ func TestLeastLoadedCPUs(t *testing.T) {
 			t.Errorf("%g CPUs with load %v: got %v, %v, want %v", tc.cpu, tc.load, got, err, tc.want)
 		}
 	}
+
+	// CPU 0 is spared on hosts with more than one CPU, unless a jail needs all of them.
+	for _, tc := range []struct {
+		host []int
+		load map[int]float64
+		cpu  float64
+		want []int
+	}{
+		{[]int{0, 1, 2, 3}, nil, 1, []int{1}},
+		{[]int{0, 1, 2, 3}, map[int]float64{1: 2, 2: 2, 3: 2}, 1, []int{1}},
+		{[]int{0, 1, 2, 3}, nil, 3, []int{1, 2, 3}},
+		{[]int{0, 1, 2, 3}, nil, 4, []int{0, 1, 2, 3}},
+		{[]int{0, 1}, map[int]float64{1: 1}, 0.5, []int{1}},
+		{[]int{0, 1}, nil, 2, []int{0, 1}},
+		{[]int{0}, nil, 0.5, []int{0}},
+		{[]int{1, 4, 7}, nil, 1, []int{1}},
+	} {
+		got, err := leastLoadedCPUs(tc.host, tc.load, tc.cpu)
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Errorf("%g CPUs on %v with load %v: got %v, %v, want %v", tc.cpu, tc.host, tc.load, got, err, tc.want)
+		}
+	}
 }

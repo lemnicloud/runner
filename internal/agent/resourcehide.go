@@ -211,13 +211,22 @@ func parseCPUMask(output string) ([]int, error) {
 }
 
 // leastLoadedCPUs picks ceil(cpu) host CPUs with the least placed load, lowest ID first
-// on ties, and returns them in ascending order.
+// on ties, and returns them in ascending order. On a host with more than one CPU, CPU 0
+// comes last whatever its load: it takes most device interrupts, so a jail gets it only
+// when it needs every CPU.
 func leastLoadedCPUs(host []int, load map[int]float64, cpu float64) ([]int, error) {
 	if cpu > float64(len(host)) {
 		return nil, fmt.Errorf("jail placement needs %g CPUs, host cpuset has %d", cpu, len(host))
 	}
+	spareCPU0 := len(host) > 1
 	order := slices.Clone(host)
 	slices.SortFunc(order, func(a, b int) int {
+		if spareCPU0 && (a == 0) != (b == 0) {
+			if a == 0 {
+				return 1
+			}
+			return -1
+		}
 		if load[a] != load[b] {
 			return cmp.Compare(load[a], load[b])
 		}
