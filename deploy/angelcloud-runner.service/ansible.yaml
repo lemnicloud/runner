@@ -32,10 +32,10 @@
     acr_kmod_version: "5"
     acr_kmod_dir: "{{ acr_root }}/data/kmod"
     # Jails see their own CPUs, memory and swap (docs/jail-resource-spoofing.md). Installs
-    # KKERNEL from acr_kkernel_repo and boots it by default; set it in host.yaml. The runner
-    # uses the view whenever KKERNEL runs and carries on without it on the stock kernel.
+    # KKERNEL from the host's kkernel pkg repository and boots it by default; set it in
+    # host.yaml. The runner uses the view whenever KKERNEL runs and carries on without it
+    # on the stock kernel.
     acr_resource_view: false
-    acr_kkernel_repo: https://packages.angelbase.ai.id/kkernel
 
   # angelcloud's runner: runs cells (one jail each) from the backend's desired state.
   # Copy the binary to bin/, put the pool's join token in join-token (0600) for the first
@@ -258,16 +258,8 @@
     - name: Install and boot the resource-view kernel
       when: acr_resource_view | bool
       block:
-        - name: Add the kkernel package repository
-          ansible.builtin.copy:
-            dest: /usr/local/etc/pkg/repos/kkernel.conf
-            mode: "0644"
-            content: |
-              kkernel: {
-                url: "{{ acr_kkernel_repo }}/${ABI}",
-                enabled: yes
-              }
-
+        # The host defines the kkernel repository, disabled so a plain pkg upgrade never
+        # touches the kernel; -r reaches it anyway.
         - name: Install the resource-view kernel
           ansible.builtin.command: pkg install -y -r kkernel FreeBSD-kernel-kkernel
           register: acr_kkernel_pkg
