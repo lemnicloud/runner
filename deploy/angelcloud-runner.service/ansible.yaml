@@ -31,11 +31,11 @@
     acr_dist_site: https://download.freebsd.org/releases
     acr_kmod_version: "5"
     acr_kmod_dir: "{{ acr_root }}/data/kmod"
-    # Jails see their own CPUs, memory and swap (docs/jail-resource-spoofing.md). Needs the
-    # patched KKERNEL that this playbook builds from kmod/freebsd and stages in a boot
-    # environment; set it in host.yaml. The runner uses the view whenever that kernel runs
-    # and carries on without it on the stock kernel, so a reboot either way needs no rerun.
+    # Jails see their own CPUs, memory and swap (docs/jail-resource-spoofing.md). Installs
+    # KKERNEL from acr_kkernel_repo and boots it by default; set it in host.yaml. The runner
+    # uses the view whenever KKERNEL runs and carries on without it on the stock kernel.
     acr_resource_view: false
+    acr_kkernel_repo: https://packages.angelbase.ai.id/kkernel
 
   # angelcloud's runner: runs cells (one jail each) from the backend's desired state.
   # Copy the binary to bin/, put the pool's join token in join-token (0600) for the first
@@ -112,9 +112,8 @@
       changed_when: false
       failed_when: false
 
-    # The resource-view module only loads on KKERNEL, so a running one means KKERNEL runs.
-    # That boot environment has its own module, which the stock module build below would
-    # overwrite.
+    # The resource-view module ships inside KKERNEL and loads only there, so a running one
+    # means KKERNEL runs.
     - name: Note whether the resource-view kernel is running
       ansible.builtin.set_fact:
         acr_rv_active: "{{ acr_kmod_active.rc == 0 and acr_kmod_active.stdout | trim == '5-resource-view' }}"
@@ -155,7 +154,7 @@
           /usr/src before deploying mac_angelcloud, or add a verified source archive flow.
 
     - name: Build and install the stock-kernel mac_angelcloud
-      when: not (acr_rv_active | bool)
+      when: not (acr_resource_view | bool)
       block:
         - name: Set kernel source paths
           ansible.builtin.set_fact:
@@ -242,92 +241,55 @@
 
     - name: Load mac_angelcloud now
       ansible.builtin.command: kldload /boot/modules/mac_angelcloud.ko
-      when: acr_kmod_active.rc != 0
+      when: acr_kmod_active.rc != 0 and not (acr_resource_view | bool)
 
     - name: Verify active mac_angelcloud version
       ansible.builtin.command: sysctl -n security.mac.angelcloud.version
       register: acr_kmod_verified
       changed_when: false
-      failed_when: acr_kmod_verified.stdout | trim != ('5-resource-view' if (acr_rv_active | bool) else acr_kmod_version)
+      failed_when: acr_kmod_verified.stdout | trim != acr_kmod_version
+      when: not (acr_resource_view | bool)
 
     # --- Resource-view kernel ---
-    # Built on this host from the pinned FreeBSD commit and kmod/freebsd's patch, then
-    # installed into a new boot environment that the next reboot tries once. A boot that
-    # fails falls back to the current environment; a good one is kept by the next run.
-    - name: Stage and activate the resource-view kernel
+    # KKERNEL comes as FreeBSD-kernel-kkernel from our pkg repository (built by
+    # .github/workflows/kkernel.yml) and installs to /boot/kernel.KKERNEL, with its
+    # mac_angelcloud inside. The stock kernel stays in /boot/kernel, updated by pkg as
+    # usual, as the fallback boot; it runs with no MAC policy of ours.
+    - name: Install and boot the resource-view kernel
       when: acr_resource_view | bool
       block:
-        - name: Install kernel build dependencies
-          community.general.pkgng:
-            state: present
-            name:
-              - git
+        - name: Add the kkernel package repository
+          ansible.builtin.copy:
+            dest: /usr/local/etc/pkg/repos/kkernel.conf
+            mode: "0644"
+            content: |
+              kkernel: {
+                url: "{{ acr_kkernel_repo }}/${ABI}",
+                enabled: yes
+              }
 
-        # A rootdev here overrides the pool's bootfs and boot-once flag, so the boot
-        # environment switches below would silently do nothing.
-        - name: Let the pool choose the boot environment
+        - name: Install the resource-view kernel
+          ansible.builtin.command: pkg install -y -r kkernel FreeBSD-kernel-kkernel
+          register: acr_kkernel_pkg
+          changed_when: "'Number of packages to be installed' in acr_kkernel_pkg.stdout"
+
+        - name: Boot the resource-view kernel by default
           ansible.builtin.lineinfile:
-            path: /boot/efi/EFI/FreeBSD/loader.env
-            regexp: '^rootdev='
+            path: /boot/loader.conf
+            create: true
+            mode: "0644"
+            regexp: '^kernel='
+            line: kernel="kernel.KKERNEL"
+
+        - name: Leave the stock kernel without our MAC policy
+          ansible.builtin.file:
+            path: /boot/modules/mac_angelcloud.ko
             state: absent
-          failed_when: false
 
-        - name: Build the resource-view kernel and module into a boot environment
-          ansible.builtin.command:
-            cmd: >-
-              sh {{ (playbook_dir ~ '/kmod/freebsd/stage-kernel.sh') | quote }}
-              {{ (playbook_dir ~ '/kmod') | quote }} {{ (acr_kmod_dir ~ '/kernel') | quote }}
-          register: acr_kkernel
-          changed_when: false
-
-        - name: Read boot environments
-          ansible.builtin.command: bectl list -H
-          register: acr_bes
-          changed_when: false
-
-        - name: Note the staged and running boot environments
-          ansible.builtin.set_fact:
-            acr_kkernel_be: "{{ acr_kkernel.stdout_lines | last }}"
-            acr_running_be: "{{ (acr_bes.stdout_lines | map('split', '\t') | selectattr(1, 'search', 'N') | first)[0] }}"
-            acr_next_be: "{{ (acr_bes.stdout_lines | map('split', '\t') | selectattr(1, 'search', 'R') | first)[0] }}"
-
-        # The base system comes from pkg. A pkg upgrade of the base kernel packages would
-        # put the stock kernel back over KKERNEL, which the resource-view module cannot
-        # load on, so they are locked in the KKERNEL environment before it first boots.
-        # Each boot environment has its own package database; the stock one is untouched.
-        - name: Lock the base kernel packages in the resource-view environment
-          ansible.builtin.shell: |
-            set -eu
-            be={{ acr_kkernel_be | quote }}
-            if [ "$be" = {{ acr_running_be | quote }} ]; then
-              root=/
-            else
-              root=$(bectl mount "$be")
-              trap 'bectl umount "$be"' EXIT
-            fi
-            for p in $(pkg -c "$root" query -g '%n' 'FreeBSD-kernel-*' | grep -v -- '-man$'); do
-              if [ "$(pkg -c "$root" query '%k' "$p")" != 1 ]; then
-                pkg -c "$root" lock -y "$p" >/dev/null
-                echo "locked $p"
-              fi
-            done
-          register: acr_kernel_lock
-          changed_when: acr_kernel_lock.stdout | length > 0
-
-        - name: Boot the staged kernel once on the next reboot
-          ansible.builtin.command: bectl activate -t {{ acr_kkernel_be | quote }}
-          when: acr_running_be != acr_kkernel_be
-
-        - name: Report the pending kernel
+        - name: Report a pending kernel switch
           ansible.builtin.debug:
-            msg: >-
-              Reboot to run {{ acr_kkernel_be }}. If it fails to come up, the reboot after
-              that returns to {{ acr_running_be }}. Run this playbook again once it is up.
-          when: acr_running_be != acr_kkernel_be
-
-        - name: Keep the running resource-view kernel
-          ansible.builtin.command: bectl activate {{ acr_kkernel_be | quote }}
-          when: acr_running_be == acr_kkernel_be and acr_next_be != acr_kkernel_be
+            msg: Reboot to run KKERNEL. Until then jails run without the resource view.
+          when: not (acr_rv_active | bool)
 
     - name: Cap the ZFS ARC
       ansible.posix.sysctl:

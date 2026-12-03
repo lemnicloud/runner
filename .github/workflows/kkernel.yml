@@ -1,0 +1,118 @@
+# Builds FreeBSD-kernel-kkernel (kmod/freebsd) for the latest patch level of each
+# supported FreeBSD release and publishes it as a pkg repository on R2, served at
+# https://packages.angelbase.ai.id/kkernel/${ABI}. Runners install it beside the
+# stock kernel and boot it by default (docs/deploy.md).
+#
+# Repository variables: R2_URL (S3 API endpoint), R2_BUCKET, R2_ACCESS_KEY.
+# Repository secret: R2_SECRET_KEY.
+name: kkernel
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - kmod/**
+      - .github/workflows/kkernel.yml
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: kkernel
+  cancel-in-progress: false
+
+env:
+  RELEASE: "15.1"
+  ABI: FreeBSD:15:amd64
+  PUBLIC_URL: https://packages.angelbase.ai.id/kkernel
+  PREFIX: kkernel
+  KEEP: "3"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.source.outputs.build }}
+      freebsd: ${{ steps.source.outputs.freebsd }}
+      stamp: ${{ steps.source.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: source
+        run: |
+          set -eu
+          freebsd=$(git ls-remote https://git.freebsd.org/src.git "refs/heads/releng/$RELEASE" | cut -f1)
+          test -n "$freebsd"
+          stamp="freebsd=$freebsd kmod=$(git rev-parse HEAD:kmod)"
+          published=$(curl -fsS "$PUBLIC_URL/$ABI/source" || true)
+          build=true
+          if [ "${{ github.event_name }}" = schedule ] && [ "$published" = "$stamp" ]; then
+            build=false
+          fi
+          echo "published: ${published:-none}"
+          echo "current:   $stamp"
+          {
+            echo "freebsd=$freebsd"
+            echo "stamp=$stamp"
+            echo "build=$build"
+          } >>"$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      AWS_ACCESS_KEY_ID: ${{ vars.R2_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_ENDPOINT_URL: ${{ vars.R2_URL }}
+      # R2 rejects the checksum headers newer AWS CLIs send by default.
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      FREEBSD_COMMIT: ${{ needs.check.outputs.freebsd }}
+      STAMP: ${{ needs.check.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the published packages
+        run: |
+          mkdir -p repo/All
+          aws s3 sync "s3://${{ vars.R2_BUCKET }}/$PREFIX/$ABI/All/" repo/All/
+
+      - name: Build the package and the repository catalog
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: ${{ env.RELEASE }}
+          usesh: true
+          cpu: 4
+          mem: 12288
+          envs: FREEBSD_COMMIT STAMP KEEP
+          prepare: pkg install -y git
+          run: |
+            set -eu
+            git init -q /usr/kksrc
+            git -C /usr/kksrc fetch -q --depth 1 https://git.freebsd.org/src.git "$FREEBSD_COMMIT"
+            git -C /usr/kksrc checkout -q FETCH_HEAD
+            release=$(sed -n 's/^REVISION="\(.*\)"/\1/p' /usr/kksrc/sys/conf/newvers.sh)
+            (cd /usr/kksrc && patch -s -p1 -F 0 <"$PWD/kmod/freebsd/resource-view-$release.patch")
+            sh kmod/freebsd/build-package.sh /usr/kksrc /var/tmp/kkout "${{ github.run_number }}"
+            cp /var/tmp/kkout/All/*.pkg repo/All/
+            # Keep the newest builds; the build number follows the last underscore.
+            ls repo/All | awk -F_ '{ print $NF, $0 }' | sort -n | awk '{ print $2 }' >/tmp/pkgs
+            drop=$(( $(wc -l </tmp/pkgs) - KEEP ))
+            if [ "$drop" -gt 0 ]; then head -n "$drop" /tmp/pkgs | sed 's|^|repo/All/|' | xargs rm -f; fi
+            pkg repo repo
+            printf '%s\n' "$STAMP" >repo/source
+            ls -la repo repo/All
+
+      - name: Publish
+        run: |
+          set -eu
+          dest="s3://${{ vars.R2_BUCKET }}/$PREFIX/$ABI"
+          # Packages first, so the catalog never names a package that isn't there yet.
+          aws s3 sync repo/All/ "$dest/All/"
+          for f in meta.conf meta packagesite.pkg packagesite.tzst data.pkg data.tzst source; do
+            if [ -f "repo/$f" ]; then aws s3 cp "repo/$f" "$dest/$f"; fi
+          done
+          aws s3 sync repo/All/ "$dest/All/" --delete
+          curl -fsS "$PUBLIC_URL/$ABI/source"

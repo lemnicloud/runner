@@ -1,3 +1,4 @@
 # The resource-view kernel: GENERIC built with kmod/freebsd/resource-view-*.patch.
+# build-package.sh adds mac_angelcloud to its modules.
 include	GENERIC
 ident	KKERNEL

@@ -14,10 +14,9 @@ all:
 
 deploy: all
 	ssh $(HOST) 'rm -rf $(TMP) && mkdir -m 0700 $(TMP)'
-	ssh $(HOST) 'mkdir -m 0700 $(TMP)/kmod $(TMP)/kmod/freebsd'
+	ssh $(HOST) 'mkdir -m 0700 $(TMP)/kmod'
 	scp -q $(BIN) deploy/angelcloud-runner.service/ansible.yaml $(HOST):$(TMP)/
 	scp -q kmod/Makefile kmod/mac_angelcloud.c $(HOST):$(TMP)/kmod/
-	scp -q kmod/freebsd/* $(HOST):$(TMP)/kmod/freebsd/
 	printf '%s\n' "$$REMOTE" | ssh $(HOST) 'sudo sh -s'
 
 define REMOTE
@@ -33,8 +32,6 @@ install -m 0755 -o root -g wheel $(TMP)/$(BIN) "$$A/bin/$(BIN)"
 install -m 0644 -o root -g wheel $(TMP)/ansible.yaml "$$A/ansible.yaml"
 install -d -m 0755 -o root -g wheel "$$A/kmod"
 install -m 0644 -o root -g wheel $(TMP)/kmod/Makefile $(TMP)/kmod/mac_angelcloud.c "$$A/kmod/"
-install -d -m 0755 -o root -g wheel "$$A/kmod/freebsd"
-install -m 0644 -o root -g wheel $(TMP)/kmod/freebsd/* "$$A/kmod/freebsd/"
 rm -rf $(TMP)
 cd "$$A"
 ansible-playbook ansible.yaml
