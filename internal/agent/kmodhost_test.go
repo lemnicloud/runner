@@ -52,8 +52,14 @@ func TestResourceHidingOnHost(t *testing.T) {
 		}
 	}
 	allowedCPU := []string{
-		"hw.ncpu", "hw.model", "hw.clockrate", "kern.smp.cpus",
+		"hw.ncpu", "kern.smp.cpus",
 		"kern.sched.topology_spec", "kern.cp_time", "kern.cp_times",
+	}
+	// Hardware identity is checked where the host has it: arm64 has no hw.clockrate.
+	for _, name := range []string{"hw.model", "hw.clockrate"} {
+		if out, err := run("sysctl", "-n", name); err == nil && strings.TrimSpace(out) != "" {
+			allowedCPU = append(allowedCPU, name)
+		}
 	}
 	before := sysctlForTest(t, "security.mac.angelcloud.denied")
 	for _, jail := range targets {
