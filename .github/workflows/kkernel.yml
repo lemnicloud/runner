@@ -91,11 +91,12 @@ jobs:
           prepare: pkg install -y git
           run: |
             set -eu
+            ws=$PWD
             git init -q /usr/kksrc
             git -C /usr/kksrc fetch -q --depth 1 https://git.freebsd.org/src.git "$FREEBSD_COMMIT"
             git -C /usr/kksrc checkout -q FETCH_HEAD
             release=$(sed -n 's/^REVISION="\(.*\)"/\1/p' /usr/kksrc/sys/conf/newvers.sh)
-            (cd /usr/kksrc && patch -s -p1 -F 0 <"$PWD/kmod/freebsd/resource-view-$release.patch")
+            (cd /usr/kksrc && patch -s -p1 -F 0 <"$ws/kmod/freebsd/resource-view-$release.patch")
             sh kmod/freebsd/build-package.sh /usr/kksrc /var/tmp/kkout "${{ github.run_number }}"
             cp /var/tmp/kkout/All/*.pkg repo/All/
             # Keep the newest builds; the build number follows the last underscore.
