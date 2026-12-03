@@ -263,13 +263,6 @@
             name:
               - git
 
-        # The kernel comes from kmod/freebsd; freebsd-update would replace it.
-        - name: Keep freebsd-update away from the kernel
-          ansible.builtin.lineinfile:
-            path: /etc/freebsd-update.conf
-            regexp: '^Components '
-            line: Components src world
-
         # A rootdev here overrides the pool's bootfs and boot-once flag, so the boot
         # environment switches below would silently do nothing.
         - name: Let the pool choose the boot environment
@@ -297,6 +290,29 @@
             acr_kkernel_be: "{{ acr_kkernel.stdout_lines | last }}"
             acr_running_be: "{{ (acr_bes.stdout_lines | map('split', '\t') | selectattr(1, 'search', 'N') | first)[0] }}"
             acr_next_be: "{{ (acr_bes.stdout_lines | map('split', '\t') | selectattr(1, 'search', 'R') | first)[0] }}"
+
+        # The base system comes from pkg. A pkg upgrade of the base kernel packages would
+        # put the stock kernel back over KKERNEL, which the resource-view module cannot
+        # load on, so they are locked in the KKERNEL environment before it first boots.
+        # Each boot environment has its own package database; the stock one is untouched.
+        - name: Lock the base kernel packages in the resource-view environment
+          ansible.builtin.shell: |
+            set -eu
+            be={{ acr_kkernel_be | quote }}
+            if [ "$be" = {{ acr_running_be | quote }} ]; then
+              root=/
+            else
+              root=$(bectl mount "$be")
+              trap 'bectl umount "$be"' EXIT
+            fi
+            for p in $(pkg -c "$root" query -g '%n' 'FreeBSD-kernel-*' | grep -v -- '-man$'); do
+              if [ "$(pkg -c "$root" query '%k' "$p")" != 1 ]; then
+                pkg -c "$root" lock -y "$p" >/dev/null
+                echo "locked $p"
+              fi
+            done
+          register: acr_kernel_lock
+          changed_when: acr_kernel_lock.stdout | length > 0
 
         - name: Boot the staged kernel once on the next reboot
           ansible.builtin.command: bectl activate -t {{ acr_kkernel_be | quote }}
