@@ -23,8 +23,8 @@ type Config struct {
 	// IPv6 gives cells and builds outbound IPv6 through NAT66 (see ipv6.go). The host needs
 	// a static global IPv6 address and net.inet6.ip6.forwarding=1.
 	IPv6 bool `json:"ipv6"`
-	// ResourceView gives jails the resource view whenever the patched kernel and its MAC
-	// policy run. On the stock kernel the runner carries on without it.
+	// ResourceView gives jails the resource view whenever KKERNEL and its MAC policy run.
+	// On the stock kernel, which has no policy, jails run without the view or hiding.
 	ResourceView bool `json:"resource_view"`
 	// The jail resolver's include file for networks' private DNS, and its control command.
 	DNSConfFile string `json:"dns_conf_file"`

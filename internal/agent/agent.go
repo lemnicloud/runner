@@ -122,8 +122,12 @@ func New(cfg *Config, log *slog.Logger) *Agent {
 }
 
 func (a *Agent) Run(ctx context.Context) error {
-	if _, err := requireResourceHiding(a.cfg.ResourceView); err != nil {
+	view, err := requireResourceHiding(a.cfg.ResourceView)
+	if err != nil {
 		return err
+	}
+	if a.cfg.ResourceView && !view {
+		a.log.Warn("KKERNEL is not running: jails get neither the resource view nor resource hiding")
 	}
 	if a.cfg.IPv6 {
 		if err := requireIPv6Forwarding(); err != nil {

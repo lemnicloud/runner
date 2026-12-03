@@ -14,16 +14,20 @@ import (
 const resourcePolicyVersion = "5"
 const resourceViewPolicyVersion = "5-resource-view"
 
-// requireResourceHiding is the fail-closed boundary for tenant code. The MAC
-// policy cannot be unloaded once active, but checking at process startup and
-// again immediately before jail creation also catches incomplete host setup.
+// requireResourceHiding is the boundary for tenant code. The MAC policy cannot
+// be unloaded once active, but checking at process startup and again
+// immediately before jail creation also catches incomplete host setup.
 //
 // It reports whether jails get the resource view. With allowView, the runner
-// follows the kernel it booted: the resource-view policy (which loads only on
-// the patched kernel) turns the view on, and the stock policy leaves it off,
-// so switching boot environments needs no config change.
+// follows the kernel it booted. KKERNEL carries the resource-view policy and
+// turns the view on. The stock kernel carries no policy at all, and jails then
+// run with neither the view nor hiding, so a host booted on its fallback kernel
+// keeps serving. Without allowView the stock v5 policy is required.
 func requireResourceHiding(allowView bool) (bool, error) {
 	if _, err := run("kldstat", "-q", "-m", "mac_angelcloud"); err != nil {
+		if allowView {
+			return false, nil
+		}
 		return false, fmt.Errorf("resource-hiding MAC policy is not loaded (run the runner Ansible playbook and reboot if requested): %w", err)
 	}
 	got, err := run("sysctl", "-n", "security.mac.angelcloud.version")
