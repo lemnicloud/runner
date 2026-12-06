@@ -82,3 +82,38 @@ func TestShellExitDisconnectsWithoutFurtherInput(t *testing.T) {
 		})
 	}
 }
+
+// A command gets the backend's stdin until eof, and its stdout, stderr and exit code come
+// back separately.
+func TestRunExecProcessPipesAndExitCode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream := &shellTestStream{ctx: ctx, sent: make(chan *runnerv1.ShellRunner, 64), input: make(chan *runnerv1.ShellBackend, 4)}
+	stream.input <- &runnerv1.ShellBackend{Body: &runnerv1.ShellBackend_Stdin{Stdin: &runnerv1.ShellStdin{Data: []byte("hello\n"), Eof: true}}}
+	cmd := exec.Command("/bin/sh", "-c", `read line; echo "out:$line"; echo "err:$line" >&2; exit 3`)
+	done := make(chan struct{})
+	go func() { runExecProcess(cmd, stream); close(done) }()
+	var out, errOut strings.Builder
+	code := int32(-100)
+	for code == -100 {
+		select {
+		case msg := <-stream.sent:
+			switch {
+			case msg.GetStdout() != nil:
+				out.Write(msg.GetStdout().GetData())
+			case msg.GetStderr() != nil:
+				errOut.Write(msg.GetStderr().GetData())
+			case msg.GetExit() != nil:
+				code = msg.GetExit().GetCode()
+			case msg.GetStartError() != nil:
+				t.Fatal(msg.GetStartError().GetMessage())
+			}
+		case <-ctx.Done():
+			t.Fatal("no exit")
+		}
+	}
+	<-done
+	if out.String() != "out:hello\n" || errOut.String() != "err:hello\n" || code != 3 {
+		t.Fatalf("stdout %q stderr %q code %d", out.String(), errOut.String(), code)
+	}
+}

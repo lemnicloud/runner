@@ -2,9 +2,11 @@ package agent
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 
 	runnerv1 "angelcloud/backend/api/runner/v1"
 	"github.com/creack/pty"
@@ -87,9 +89,20 @@ func (a *Agent) bridgeGRPCShell(open *runnerv1.OpenShell, stream runnerv1.Runner
 		return
 	}
 	defer envFile.Close()
-	cmd := exec.Command("jexec", "-U", user, jailName(open.GetCellId(), gen), "/bin/sh", "-c", jailEnvPrelude+"cd "+shellQuote(dir)+" && exec "+shellQuote(program))
+	run := "exec " + shellQuote(program)
+	if open.GetCommand() != "" {
+		// A command runs through the runtime's shell, which takes -c like sh.
+		run += " -c " + shellQuote(open.GetCommand())
+	}
+	cmd := exec.Command("jexec", "-U", user, jailName(open.GetCellId(), gen), "/bin/sh", "-c", jailEnvPrelude+"cd "+shellQuote(dir)+" && "+run)
 	cmd.Env = jailExecEnv
 	cmd.ExtraFiles = []*os.File{envFile}
+	if open.GetCommand() != "" {
+		a.log.Info("exec start", "cell", open.GetCellId())
+		defer a.log.Info("exec done", "cell", open.GetCellId())
+		runExecProcess(cmd, stream)
+		return
+	}
 	ptmx, err := pty.Start(cmd)
 	if err != nil {
 		a.log.Warn("opening a shell failed", "cell", open.GetCellId(), "error", err)
@@ -164,4 +177,103 @@ func bridgeShellProcess(cmd *exec.Cmd, ptmx *os.File, stream runnerv1.Runner_She
 	case <-inputDone:
 	case <-stream.Context().Done():
 	}
+}
+
+// runExecProcess runs a command with pipes, no terminal: the backend's stdin (until eof),
+// stdout and stderr streamed back separately, then the exit code. It ends early, killing the
+// command, when the backend goes away.
+func runExecProcess(cmd *exec.Cmd, stream runnerv1.Runner_ShellClient) {
+	startError := func() {
+		_ = stream.Send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_StartError{StartError: &runnerv1.ShellStartError{Message: "The command didn't start."}}})
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		startError()
+		return
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		startError()
+		return
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		startError()
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		startError()
+		return
+	}
+	defer cmd.Process.Kill()
+	var sendMu sync.Mutex
+	send := func(msg *runnerv1.ShellRunner) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		return stream.Send(msg)
+	}
+	var wg sync.WaitGroup
+	pipe := func(r io.Reader, wrap func([]byte) *runnerv1.ShellRunner) {
+		defer wg.Done()
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				if send(wrap(append([]byte(nil), buf[:n]...))) != nil {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+	wg.Add(2)
+	go pipe(stdout, func(b []byte) *runnerv1.ShellRunner {
+		return &runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_Stdout{Stdout: &runnerv1.ShellStdout{Data: b}}}
+	})
+	go pipe(stderr, func(b []byte) *runnerv1.ShellRunner {
+		return &runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_Stderr{Stderr: &runnerv1.ShellStderr{Data: b}}}
+	})
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
+		closed := false
+		for {
+			msg, err := stream.Recv()
+			if err != nil {
+				return
+			}
+			if in := msg.GetStdin(); in != nil && !closed {
+				if len(in.GetData()) > 0 {
+					if _, err := stdin.Write(in.GetData()); err != nil {
+						closed = true
+						_ = stdin.Close()
+						continue
+					}
+				}
+				if in.GetEof() {
+					closed = true
+					_ = stdin.Close()
+				}
+			}
+		}
+	}()
+	output := make(chan struct{})
+	go func() { wg.Wait(); close(output) }()
+	select {
+	case <-output:
+	case <-gone:
+		return
+	case <-stream.Context().Done():
+		return
+	}
+	err = cmd.Wait()
+	code := 0
+	if cmd.ProcessState != nil {
+		code = cmd.ProcessState.ExitCode()
+	} else if err != nil {
+		code = -1
+	}
+	_ = send(&runnerv1.ShellRunner{Body: &runnerv1.ShellRunner_Exit{Exit: &runnerv1.ShellExit{Code: int32(code)}}})
 }
