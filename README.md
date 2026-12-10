@@ -1,64 +1,134 @@
 # angelcloud runner
 
-Agent on each FreeBSD host: builds runtimes (defined in the backend's `runtimes` collection) into ZFS templates, checks out services from git into ZFS datasets and runs their build scripts in throwaway build jails, and reconciles desired state from the backend into cells, one jail each (ZFS clones, VNET, rctl limits including disk throttles, dummynet bandwidth caps, pf, network bridges, private DNS). It also creates, resizes, mounts and destroys volumes, injects environment variables, captures logs, and destroys runtime templates the backend retires.
+The per-host agent for **angelcloud**, a self-hosted PaaS that runs every service in its own FreeBSD jail.
 
-Design docs live in the `docs` repository.
+One runner process runs on each FreeBSD 15 host. It registers with the backend, watches its desired state, and converges the host toward it: runtime templates, source checkouts, build jails, service cells, volumes, private networks, environment files, logs and metrics. It is a level-triggered reconciler — a new revision makes the next reconcile happen sooner, and a backend outage never stops already-running cells.
 
-Git repository traffic uses a temporary loopback CONNECT proxy for HTTPS and SSH
-(the latter uses FreeBSD's base `/usr/bin/nc`). Each connection resolves once,
-rejects nonpublic addresses, and connects to the checked IP. Private Git servers
-are therefore unsupported, including public names that resolve privately. Redirects
-receive the same checks. Captured cancellable host-command output is limited to 8 MiB; exceeding
-it cancels the command and its process group.
+The runner is the only component that touches workloads. The [backend](../backend) holds desired state; [kproxy](../kproxy) serves traffic; the runner runs the jails.
 
-## Host setup
+## Contents
 
-An admin prepares each host once; after that the runner manages everything per cell. The files referenced here are in [`etc/`](etc). Requires FreeBSD 15 with ZFS.
+- [What a runner does](#what-a-runner-does)
+- [Requirements](#requirements)
+- [Quick start with Ansible](#quick-start-with-ansible)
+- [Configuration](#configuration)
+- [Manual host setup](#manual-host-setup)
+- [Kernel resource policy](#kernel-resource-policy)
+- [Firewall ownership](#firewall-ownership)
+- [IPv6](#ipv6)
+- [Metrics](#metrics)
+- [Direct S3 listener](#direct-s3-listener)
+- [Updates](#updates)
+- [Testing](#testing)
+- [Related repositories](#related-repositories)
 
-On a host managed with per-service Ansible playbooks under `/data/srv/apps`, use [`deploy/angelcloud-runner.service/`](deploy/angelcloud-runner.service/ansible.yaml) instead of the steps below. Copy the folder there, add the binary to `bin/` and the pool's join token to `join-token` (`0600`), and run its `ansible.yaml`. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, the `unbound` package as the cells' resolver (the host's own DNS is untouched), the ZFS dataset (mounted at `/angelcloud`), the pf blocks (checked with `pfctl -n` but not loaded: reloading pf also resets tables defined in `pf.conf`, so you pick the moment), and the `angelcloud_runner` service. It also writes `dummynet_load="YES"` to `/boot/loader.conf` and loads dummynet immediately, so per-cell network caps survive a reboot without one now. Settings for one host go in `host.yaml` next to the playbook (a deploy replaces `ansible.yaml`, never `host.yaml`). With `acr_ipv6: true` and `acr_ipv6_address` (the host's stable global IPv6 address) there, it also checks that address is on the host and usable, maintains `ext_ip6` in the PF configuration and references `$ext_ip6` in the cell NAT66 rule, turns on IPv6 forwarding (now and at boot), and sets `ipv6` in `runner.json`, so cells get outbound IPv6. Runner process logs go to `/data/log/angelcloud/`; service logs go directly from in-memory Unix sockets to VictoriaLogs.
+## What a runner does
 
-The playbook also builds and loads `mac_angelcloud`, a non-unloadable FreeBSD MAC policy that lets cells inspect CPU identity, count, nominal capacity, topology and time counters while denying host load averages, dynamic CPU telemetry, RAM, ZFS ARC and swap sysctls. CPU time counters remain readable because Node-compatible `os.cpus()` implementations require them even when callers only access the CPU model. Current frequency, temperature and C-state usage remain hidden. The policy also hides filesystem statistics for the jail root, release and runtime mounts. Attached customer volumes below `/srv`, plus `/tmp` and `/var/tmp`, remain visible to `df` and `statfs`. It downloads the matching release's `src.txz`, verifies it against the FreeBSD release `MANIFEST`, installs the module in `/boot/modules`, and loads it at boot. The runner fails closed when the module is absent or its policy version is wrong. A policy update needs a maintenance reboot because the active policy is intentionally not unloadable.
+| Area | Responsibility |
+|---|---|
+| Runtimes | Builds operator-defined FreeBSD userlands into read-only ZFS templates, validates ELF dependencies and smoke tests, publishes versions, retires unused ones |
+| Source | Fetches Git repositories over an egress-checked loopback proxy, snapshots editor source, keeps one dataset per release, never stores credentials in the checkout |
+| Builds | Runs a service's build script in a throwaway jail with the tier's limits, a shared build cache, the service's environment, and a namespace time/quota limit |
+| Cells | Creates one jail per cell with a VNET, rctl limits, dummynet caps, pf anchors, read-only runtime and release mounts, writable scratch, and environment files on tmpfs |
+| Volumes | Creates, resizes, snapshots, clones, copies, mounts and destroys ZFS datasets; runs scheduled exports |
+| Networks | Creates bridges, VXLAN interfaces and private DNS records; joins cells to namespace networks |
+| Observability | Streams application and build logs to VictoriaLogs; serves Prometheus metrics; reports cell, release, runtime and volume status to the backend |
+| Lifecycle | Reconciles desired state, cleans orphaned repositories, handles shells and one-shot exec, and removes retired templates |
 
-Cells use `enforce_statfs=1`, while the policy permits mount statistics for customer volumes strictly below `/srv/` and for `/tmp` and `/var/tmp`. `df` and `getfsstat(2)` omit the jail root, release, devfs and private runtime mounts. Direct `statfs(2)` calls on them fail with `EPERM`. Attached volumes report their own ZFS `refquota`. Scratch reports the tmpfs cap. Build jails have no volume mounts, so they see no filesystem-capacity information.
+Git traffic goes through a temporary loopback CONNECT proxy for HTTPS and SSH (SSH uses FreeBSD's base `/usr/bin/nc`). Each connection resolves once, rejects non-public addresses, and connects to the checked IP, so private Git servers are unsupported, including public names that resolve privately. Redirects get the same checks. Captured host-command output is capped at 8 MiB; exceeding it cancels the command and its process group.
 
-### Activating a kernel-policy update
+## Requirements
 
-The policy cannot be replaced while loaded. Use a maintenance window for each runner:
+- **FreeBSD 15** with ZFS. The default dataset prefix is `zroot/angelcloud`.
+- Root access. The runner creates jails, mounts filesystems, changes firewall anchors and writes under `/var/db` and `/angelcloud`.
+- `git` on the host (checkouts run on the host, not in jails) and a working `pkg`/`fetch`.
+- `rctl` enabled (`kern.racct.enable=1`), `dummynet` for network caps, `pf`, and `local_unbound` for the cell resolver.
+- Go 1.27.3+ on the build machine. The runner itself is a static FreeBSD binary.
+- Ansible only if you use the provided playbook.
+- Network reachability to the backend's gRPC listener. The runner does not call the backend over HTTP.
 
-1. Announce a maintenance window and pause user deploys. AngelCloud does not have a working runner-drain/evacuation workflow yet, so cells on this runner will be unavailable during its reboot.
-2. Run `make deploy HOST=<runner-host>`. The playbook installs the new module in `/boot/modules`. If an older `mac_angelcloud` is already active, the final version check intentionally fails and the new runner refuses to start until reboot.
-3. Reboot the host with `ssh <runner-host> sudo shutdown -r now`. This loads the new module before the runner and recreates every cell with the new jail parameters.
-4. After the host returns, verify `sysctl -n security.mac.angelcloud.version` prints the version required by `internal/agent/resourcehide.go`, `kldstat -q -m mac_angelcloud` succeeds, and `service angelcloud_runner status` reports running.
-5. Run the host tests below, or at minimum enter a cell and verify `df -h` lists only attached volumes and `sysctl -n hw.physmem` returns no value.
-6. Resume user deploys after all expected cells report healthy.
+## Quick start with Ansible
 
-### Settings in `runner.json`
+The playbook is the supported path. It sets up the devfs ruleset, the `/var/run/angel` tmpfs, `lo1`, `unbound`, the ZFS dataset, pf, dummynet, the kernel module (or optional resource-view kernel), the rc service, and a generated `runner.json`.
 
-| Key | Default | |
+On the host, under `/data/srv/apps/angelcloud-runner.service` (or your own app directory):
+
+```text
+bin/angelcloud-runner       the FreeBSD binary, built elsewhere
+join-token                  the pool's join token, mode 0600
+ansible.yaml                this repository's deploy/angelcloud-runner.service/ansible.yaml
+host.yaml                   optional per-host overrides (see below)
+```
+
+Run:
+
+```sh
+cd /data/srv/apps/angelcloud-runner.service
+ansible-playbook ansible.yaml
+```
+
+A deploy replaces `ansible.yaml` but never `host.yaml`. The playbook validates its pf blocks with `pfctl -n` but does not load them; reload pf yourself when it suits. Settings for one host belong in `host.yaml`:
+
+```yaml
+acr_ipv6: true
+acr_ipv6_address: "2001:db8::10"
+acr_resource_view: true
+acr_metrics_listen: "127.0.0.1:9101"
+acr_storage_endpoint: "10.67.67.1:7444"
+```
+
+> The playbook's defaults describe the maintainers' development environment. Review `acr_backend_url`, `acr_private_address`, `acr_zfs_dataset`, `acr_pf_conf` and the package repository settings before running it.
+
+For routine binary or configuration updates:
+
+```sh
+ansible-playbook ansible.yaml --tags application
+```
+
+This applies the prebuilt runner and host settings without rebuilding the kernel module, installing packages, reconfiguring networking or touching pf. Run the full playbook only for host provisioning.
+
+## Configuration
+
+`runner.json` is deliberately small: only what the runner needs before it can reach the backend. Everything else comes from the backend's watch feed.
+
+| Key | Default | Meaning |
 |---|---|---|
-| `backend_url`, `name`, `join_token` | | Required; the join token is only used for the first registration |
-| `credentials_file`, `state_file` | `/var/db/angelcloud/runner.cred`, `.state` | |
-| `zfs_prefix` | `zroot/angelcloud` | |
-| `private_address` | | |
-| `ipv6` | false | Outbound IPv6 for cells and builds through NAT66 (`fd00:b1e5:5ed::/48`). The runner won't start with it on unless `net.inet6.ip6.forwarding` is `1`. Running cells get it at their next start |
-| `dns_conf_file`, `dns_control` | `/var/unbound/conf.d/angel-networks.conf`, `local-unbound-control` | Networks' private DNS: the file the runner writes, and the command it runs with `reload` |
-| `jail_conf_dir` | `/var/db/angel/jails` | Generated `jail.conf`, fstab and rctl files per cell. Set it before the first cell starts: stopping a cell reads its config from here |
-| `metrics_listen` | (off) | Address of the Prometheus exporter, for example `127.0.0.1:9101`. Serves `GET /metrics` (see below) |
-| `grpc_target` | | Required `host:port` of the backend runner gRPC service. Control, file transfer, and shells use gRPC |
-| `grpc_ca_file`, `grpc_server_name` | system pool, target host | PEM CA bundle and optional TLS server name |
-| `grpc_plaintext` | true | Defaults to plaintext; set false to enable verified TLS |
+| `backend_url` | required | Required configuration; all control traffic currently uses gRPC |
+| `name` | required | Unique runner name |
+| `join_token` | — | Pool join token; used only for the first registration |
+| `credentials_file` | `/var/db/angelcloud/runner.cred` | Stored credentials after registration |
+| `state_file` | `/var/db/angelcloud/runner.state` | Local reconcile state |
+| `zfs_prefix` | `zroot/angelcloud` | Parent dataset for templates, repos, jails and volumes |
+| `private_address` | — | Host address runners and the backend use for private traffic |
+| `ipv6` | `false` | Outbound IPv6 for cells and builds through NAT66 (`fd00:b1e5:5ed::/48`); requires `net.inet6.ip6.forwarding=1` |
+| `resource_view` | `false` | Use the resource-view kernel policy when KKERNEL is running |
+| `dns_conf_file` | `/var/unbound/conf.d/angel-networks.conf` | Private-network DNS include file |
+| `dns_control` | `local-unbound-control` | Command used to reload the resolver |
+| `jail_conf_dir` | `/var/db/angel/jails` | Generated `jail.conf`, fstab and rctl files per cell; set before the first cell starts |
+| `known_hosts_dir` | `/var/db/angelcloud/known_hosts` | Trusted Git host keys, one file per namespace |
+| `metrics_listen` | off | Prometheus exporter address, for example `127.0.0.1:9101` |
+| `grpc_target` | required | Backend runner gRPC `host:port` |
+| `grpc_ca_file` | system pool | PEM CA bundle for the backend |
+| `grpc_server_name` | target host | TLS server name override |
+| `grpc_plaintext` | `true` | Set `false` for verified TLS |
+| `storage_endpoint` | off | Address for the direct S3 gRPC listener; must bind `private_address` |
+| `storage_cert`, `storage_key` | — | TLS for the S3 listener (IP SAN required) |
 
-Cell environment files always live on the `/var/run/angel` tmpfs: they hold secrets.
+Cell environment files always live on the `/var/run/angel` tmpfs because they contain secrets.
 
-The backend listens for runner gRPC on `127.0.0.1:7443` with no extra flags. Set `--grpcListen` to move it, or pass an empty value to turn it off. TLS is optional on the backend: provide both `--grpcCert` and `--grpcKey` to enable it. No transport flag is needed for plaintext, including over WireGuard. Set `grpc_plaintext: false` to enable verified TLS. The runner does not call the backend over HTTP. Log ingest and Prometheus stay on their own ports.
+The backend listens for runner gRPC on `127.0.0.1:7443` by default. Set `--grpcListen` on the backend to move it, or pass an empty value to disable it. TLS is optional on the backend: provide both `--grpcCert` and `--grpcKey`. Plaintext is the default, including over WireGuard; no transport flag is needed for it. Set `grpc_plaintext: false` to require verified TLS.
+
+## Manual host setup
+
+The playbook automates these steps. Use them when you manage a host yourself.
 
 ### 1. Kernel and sysctls
 
-`mac_angelcloud` is mandatory. The Ansible playbook installs it automatically. A manually managed host must build [`kmod/mac_angelcloud.c`](kmod/mac_angelcloud.c) against sources matching its kernel, install `mac_angelcloud.ko` in `/boot/modules`, add `mac_angelcloud_load="YES"` to `/boot/loader.conf`, and load it before starting the runner.
+The default mode requires `mac_angelcloud`. Build [`kmod/mac_angelcloud.c`](kmod/mac_angelcloud.c) against sources matching the host kernel, install `mac_angelcloud.ko` in `/boot/modules`, add `mac_angelcloud_load="YES"` to `/boot/loader.conf`, and load it before starting the runner.
 
 ```sh
-echo 'kern.racct.enable=1' >> /boot/loader.conf     # rctl (needs a reboot)
-echo 'dummynet_load="YES"' >> /boot/loader.conf     # network caps; the runner loads dummynet on demand (and sets net.inet.ip.dummynet.io_fast=1), this keeps it after a reboot
+echo 'kern.racct.enable=1' >> /boot/loader.conf     # rctl; needs a reboot
+echo 'dummynet_load="YES"' >> /boot/loader.conf     # network caps
 cat >> /etc/sysctl.conf.local <<'EOF'
 security.bsd.see_other_uids=0
 security.bsd.unprivileged_read_msgbuf=0
@@ -67,7 +137,9 @@ vfs.zfs.arc.max=536870912
 EOF
 ```
 
-Size `vfs.zfs.arc.max` for the host: runners are dedicated machines and cell memory caps can add up to all of RAM (or more, when the pool oversells memory), so a capped ARC keeps the host's own memory predictable.
+Size `vfs.zfs.arc.max` for the host. Runners are dedicated machines and cell memory caps can add up to all of RAM (or more when a pool oversells memory), so a capped ARC keeps host memory predictable.
+
+For the optional resource-view mode, see [Kernel resource policy](#kernel-resource-policy).
 
 ### 2. Networking and firewall
 
@@ -78,15 +150,15 @@ install -m 0600 etc/pf.conf /etc/pf.conf            # then set ext_if
 cat etc/devfs.rules >> /etc/devfs.rules
 ```
 
-[`etc/pf.conf`](etc/pf.conf) is the whole firewall. Set `ext_if` to the host's outbound interface; nothing else in it is host-specific. To also record blocked packets, set `pflog_enable=YES`.
+[`etc/pf.conf`](etc/pf.conf) is the whole firewall. Set `ext_if` to the host's outbound interface; nothing else is host-specific. To record blocked packets, set `pflog_enable=YES`.
 
-For outbound IPv6 from cells, give `ext_if` a static global IPv6 address (not a SLAAC temporary or deprecated one) and set `ext_ip6` in `pf.conf` to it: cells' IPv6 is NATed to that one address. `($ext_if)` would rotate through every address on the interface, link-local and deprecated ones included. Then:
+For outbound IPv6, give `ext_if` a static global IPv6 address (not a SLAAC temporary or deprecated one) and set `ext_ip6` in `pf.conf`. Cells' IPv6 is NATed to that one address; `($ext_if)` would rotate through every address on the interface, including link-local and deprecated ones. Then:
 
 ```sh
 sysrc ipv6_gateway_enable=YES && sysctl net.inet6.ip6.forwarding=1
 ```
 
-and set `"ipv6": true` in `runner.json`, and reload pf.
+Set `"ipv6": true` in `runner.json` and reload pf.
 
 ### 3. Cell DNS resolver
 
@@ -95,17 +167,18 @@ service local_unbound setup
 install -m 0644 etc/unbound-angel.conf /var/unbound/conf.d/angel.conf
 ```
 
-On a VM behind a resolver that breaks DNSSEC (the macOS NAT resolver, for example), add `module-config: "iterator"` to that file.
+On a VM behind a resolver that breaks DNSSEC (for example the macOS NAT resolver), add `module-config: "iterator"` to that file.
 
 ### 4. Storage and directories
 
 ```sh
-zfs create -o compression=zstd -o atime=off -o setuid=off -o mountpoint=/angelcloud zroot/angelcloud
-echo 'tmpfs	/var/run/angel	tmpfs	rw,mode=0700	0	0' >> /etc/fstab   # cell env files (secrets) never touch ZFS
+zfs create -o compression=zstd -o atime=off -o setuid=off \
+  -o mountpoint=/angelcloud zroot/angelcloud
+echo 'tmpfs /var/run/angel tmpfs rw,mode=0700 0 0' >> /etc/fstab
 install -d -m 0700 /var/run/angel /var/db/angel/jails
 ```
 
-The runner creates the datasets under `zroot/angelcloud` (`templates`, `repos`, `jails`, `volumes`) as it needs them. They inherit the parent dataset's `/angelcloud` mountpoint. A different dataset prefix goes in `zfs_prefix`.
+The runner creates `templates`, `repos`, `jails` and `volumes` under `zfs_prefix` as needed. They inherit the parent dataset's `/angelcloud` mountpoint. A different prefix goes in `zfs_prefix`.
 
 ### 5. Install, register and start
 
@@ -113,100 +186,159 @@ The runner creates the datasets under `zroot/angelcloud` (`templates`, `repos`, 
 install -m 0755 angelcloud-runner /usr/local/bin/
 install -m 0555 rc.d/angelcloud_runner /usr/local/etc/rc.d/
 install -d -m 0700 /usr/local/etc/angelcloud
-install -m 0600 etc/runner.json.sample /usr/local/etc/angelcloud/runner.json   # then edit it
+install -m 0600 etc/runner.json.sample /usr/local/etc/angelcloud/runner.json
 sysrc angelcloud_runner_enable=YES
 reboot
 ```
 
-In `runner.json`, set the backend URL, a unique runner name, and a join token for the pool the host belongs to (operators create pools and join tokens in the backend). On first start the runner registers, stores its credentials in `/var/db/angelcloud/runner.cred`, and gets its cell subnet; the join token isn't used again.
-## Who changes the firewall
+Edit `runner.json` first: set `backend_url`, a unique `name`, `grpc_target`, and a join token for the pool the host belongs to. On first start the runner registers, stores credentials in `/var/db/angelcloud/runner.cred`, and receives its cell subnet. The join token is not used again.
 
-| | Changes | When |
+Operators create pools and join tokens in the backend. A join token is stored as a SHA-256 hash; generate the token, keep it, and paste only its hash into the `pool_join_tokens` record.
+
+## Kernel resource policy
+
+FreeBSD host resource sysctls are global. The runner can hide host load, memory, swap and ZFS ARC counters from cells while leaving CPU identity, topology, page size and CPU-time counters readable. There are two modes:
+
+**Default: stock kernel + `mac_angelcloud`.** The playbook builds the module from `kmod/`, installs it in `/boot/modules`, loads it, and verifies `security.mac.angelcloud.version`. The runner fails closed if the module is absent or its policy version is wrong. A policy update needs a maintenance reboot because the active policy is deliberately not unloadable.
+
+**Optional: resource-view kernel (`acr_resource_view: true`).** The playbook installs `FreeBSD-kernel-kkernel` from a configured `kkernel` package repository, boots it by default, and leaves the stock kernel without the policy as a fallback. This mode gives cells their own CPU, memory and swap view. Build the kernel package with [`.github/workflows/kkernel.yml`](.github/workflows/kkernel.yml) or provide an equivalent repository. Until the host reboots into KKERNEL, cells run without the view.
+
+In both modes, cells use `enforce_statfs=1`. The policy permits mount statistics for customer volumes strictly below `/srv/` and for `/tmp` and `/var/tmp`; `df` and `getfsstat(2)` omit the jail root, release, devfs and private runtime mounts, and direct `statfs(2)` calls on them fail with `EPERM`. Attached volumes report their own ZFS `refquota`; scratch reports the tmpfs cap. Build jails have no volume mounts, so they see no filesystem-capacity information.
+
+### Activating a kernel-policy update
+
+The policy cannot be replaced while loaded. Use a maintenance window for each runner:
+
+1. Announce the window and pause user deploys. angelcloud does not yet have a runner-drain/evacuation workflow, so cells on this runner are unavailable during its reboot.
+2. Run `make deploy HOST=<runner-host>`. The playbook installs the new module in `/boot/modules`. If an older `mac_angelcloud` is active, the final version check fails on purpose and the new runner refuses to start until reboot.
+3. Reboot: `ssh <runner-host> sudo shutdown -r now`. The new kernel policy loads before the runner and every cell is recreated with the new parameters.
+4. Verify `sysctl -n security.mac.angelcloud.version` matches the version required by `internal/agent/resourcehide.go`, `kldstat -q -m mac_angelcloud` succeeds, and `service angelcloud_runner status` reports running.
+5. Run the host tests below, or at minimum enter a cell and check `df -h` lists only attached volumes and `sysctl -n hw.physmem` returns no value.
+6. Resume deploys after all expected cells report healthy.
+
+## Firewall ownership
+
+| Object | Changed by | When |
 |---|---|---|
 | `/etc/pf.conf` | The admin, once | At host setup. The backend never touches pf, and the runner never edits this file. |
-| `angel/<jail>` anchors | The runner | When a cell starts: allow its egress, and let the edge reach its web port, through the tier's dummynet pipes when it sets network caps. Flushed when the cell stops, and the pipes are deleted. |
-| Network bridges (`angnet*`) and interfaces (`ajn*`), in group `angelnet` | The runner | When a cell in a network starts or stops. The `angel` rules don't apply to them (see below). |
+| `angel/<jail>` anchors | The runner | Cell start: egress, edge access to the web port, dummynet pipes. Flushed when the cell stops. |
+| `angnet*` bridges and `ajn*` interfaces (group `angelnet`) | The runner | When a cell in a private network starts or stops. The `angel` rules do not apply to them. |
 | `/var/unbound/conf.d/angel-networks.conf` | The runner | When a network's healthy cells change; then it reloads the resolver. |
 
-Reloading `/etc/pf.conf` (`pfctl -f /etc/pf.conf`) is safe at any time: the per-cell anchors are loaded separately and survive it, and established connections keep their state.
+Reloading `/etc/pf.conf` at any time is safe: per-cell anchors are loaded separately and survive it, and established connections keep their state.
 
 ### If the host denies by default
 
-`pf.conf` passes host traffic (`pass all`) and restricts only the `angel` interface group, the cells' platform interfaces. Traffic between cells in a network crosses a bridge, whose interfaces are in a separate group, `angelnet`, and `pass all` is what lets it through. To replace `pass all` with a default-deny host policy, keep the `angel` rules unchanged after it and add:
+`pf.conf` passes host traffic (`pass all`) and restricts only the `angel` interface group, the cells' platform interfaces. Traffic between cells in a network crosses a bridge, whose interfaces are in `angelnet`; `pass all` lets it through. To replace `pass all` with a default-deny host policy, keep the `angel` rules unchanged after it and add:
 
-```
-block all                       # instead of "pass all"
-pass out quick on $ext_if       # host egress, and cell egress after NAT (cells reach the internet, the resolver forwards)
-pass quick on angelnet          # traffic between cells inside a network
-pass in on $ext_if proto tcp to port { 80, 443 }   # only on hosts that also run kproxy
-pass in on $ext_if proto udp to port 443         # HTTP/3 on kproxy hosts
+```text
+block all
+pass out quick on $ext_if                              # host egress, and cell egress after NAT
+pass quick on angelnet                                 # traffic between cells in a network
+pass in on $ext_if proto tcp to port { 80, 443 }       # only on hosts that also run kproxy
+pass in on $ext_if proto udp to port 443               # HTTP/3 on kproxy hosts
 ```
 
-plus whatever the host itself needs (SSH, the backend, and across hosts WireGuard on UDP 51820 from peer runners, VXLAN on UDP 4789 only on `wg0`). This variant hasn't been tested on the dev VM yet.
+Add whatever the host itself needs (SSH, the backend, WireGuard UDP 51820 from peer runners, VXLAN UDP 4789 only on `wg0`). This variant has not been tested on the dev VM.
+
+## IPv6
+
+Cells get outbound IPv6 through NAT66 when `ipv6` is on:
+
+- The host needs a static global IPv6 address and `net.inet6.ip6.forwarding=1`.
+- `pf.conf` references `$ext_ip6` in the cell NAT66 rule.
+- Cells get addresses from `fd00:b1e5:5ed::/48` (the same prefix on every host), routed through the host.
+- Running cells pick it up at their next start.
+
+The Ansible playbook checks the address and maintains the pf entry when `acr_ipv6: true` and `acr_ipv6_address` are set in `host.yaml`.
 
 ## Metrics
 
 With `metrics_listen` set, the runner serves Prometheus text at `GET /metrics`. A scrape reports the cells and volumes as of the last reconcile and never waits for one.
 
-Cells (running ones, not build jails), labeled `namespace_id`, `service_id`, `service`, `cell_id`, `slot`:
+Cells (running cells, not build jails), labeled `namespace_id`, `service_id`, `service`, `cell_id`, `slot`:
 
 | Series | Type | Source |
 |---|---|---|
-| `angelcloud_cell_cpu_percent` | gauge | rctl `pcpu`, percent of one core (the tier's CPU unit) |
-| `angelcloud_cell_memory_bytes` | gauge | rctl `memoryuse` (what the tier's memory cap counts) |
-| `angelcloud_cell_disk_read_bytes_total` | counter | ZFS kstat `nread`, one series per dataset: the jail root (`dataset="root"`) and each volume (`dataset="volume"`, `volume_id`) |
+| `angelcloud_cell_cpu_percent` | gauge | rctl `pcpu`, percent of one core |
+| `angelcloud_cell_memory_bytes` | gauge | rctl `memoryuse` |
+| `angelcloud_cell_disk_read_bytes_total` | counter | ZFS kstat `nread`, per dataset (`root`, `volume`) |
 | `angelcloud_cell_disk_write_bytes_total` | counter | ZFS kstat `nwritten`, same datasets |
-| `angelcloud_cell_network_receive_bytes_total` | counter | the cell's epair, labeled `iface` `platform` or `private` |
+| `angelcloud_cell_network_receive_bytes_total` | counter | the cell's epair (`platform` or `private`) |
 | `angelcloud_cell_network_transmit_bytes_total` | counter | same |
 
 Services with cells here, labeled `namespace_id`, `service_id`, `service`:
 
 | Series | Type | Source |
 |---|---|---|
-| `angelcloud_repo_used_bytes` | gauge | `zfs used` of `repos/<namespace>`, labeled `namespace_id` |
-| `angelcloud_repo_quota_bytes` | gauge | `zfs quota` of that dataset. Left out when the value is 0 |
+| `angelcloud_repo_used_bytes` | gauge | `zfs used` of `repos/<namespace>` |
+| `angelcloud_repo_quota_bytes` | gauge | `zfs quota`, omitted when 0 |
 
-Volumes, labeled `namespace_id`, `service_id` (the service it's attached to, `(none)` when detached), `volume_id`:
+Volumes, labeled `namespace_id`, `service_id` (`(none)` when detached), `volume_id`, `storage_type` (`disk`, `s3_private`, `s3_public`):
 
 | Series | Type | Source |
 |---|---|---|
-| `angelcloud_volume_used_bytes` | gauge | `zfs used`, labeled `storage_type`: `disk`, `s3_private` or `s3_public`. Changing a volume's S3 access starts a new series |
-| `angelcloud_volume_quota_bytes` | gauge | `zfs refquota` (the volume's size), labeled `storage_type` |
+| `angelcloud_volume_used_bytes` | gauge | `zfs used` |
+| `angelcloud_volume_quota_bytes` | gauge | `zfs refquota` |
 
 Service logging:
 
 | Series | Type | Source |
 |---|---|---|
-| `angelcloud_log_queue_entries`, `angelcloud_log_queue_bytes` | gauge | Entries and bytes waiting in the in-memory VictoriaLogs queue |
-| `angelcloud_log_entries_dropped_total` | counter | Entries dropped because the queue was full, logging was disabled, or VictoriaLogs rejected the batch, labeled by `reason` (`queue_full`, `disabled`, `rejected`) |
-| `angelcloud_log_entries_truncated_total` | counter | Messages shortened to 16 KiB |
-| `angelcloud_log_delivery_errors_total` | counter | Failed VictoriaLogs upload attempts |
+| `angelcloud_log_queue_entries`, `angelcloud_log_queue_bytes` | gauge | entries and bytes waiting in the in-memory VictoriaLogs queue |
+| `angelcloud_log_entries_dropped_total` | counter | dropped entries, labeled by `reason` (`queue_full`, `disabled`, `rejected`) |
+| `angelcloud_log_entries_truncated_total` | counter | messages shortened to 16 KiB |
+| `angelcloud_log_delivery_errors_total` | counter | failed VictoriaLogs upload attempts |
 
-Disk IO counts bytes through the filesystem, ARC hits included, per dataset (rctl's `readbps` and `writebps` reset every second, so they can't be totaled). Sum a cell's datasets after `rate()`, never before: its root series starts over at each jail start. Network counts are read on the host side of each epair, with the directions swapped to the cell's point of view. rctl, interface and ZFS counters are read with system calls (`rctl_get_racct`, `NET_RT_IFLIST`, `__sysctlbyname`). Each dataset's `objsetid` is looked up once with `zfs get`, and volume space is one `zfs get` per scrape.
+Disk I/O counts bytes through the filesystem, ARC hits included, per dataset. rctl's `readbps`/`writebps` reset every second, so they cannot be totaled. Sum a cell's datasets after `rate()`, never before: its root series starts over at each jail start. Network counters are read on the host side of each epair with the directions swapped to the cell's point of view. rctl, interface and ZFS counters come from system calls; each dataset's `objsetid` is looked up once with `zfs get`, and volume space is one `zfs get` per scrape.
 
-## Checking network caps on a host
+Keep the exporter off public networks: its labels include namespace and service IDs.
 
-`internal/agent/nethost_test.go` (build tag `nethost`, skipped by `go test ./...`) links a throwaway VNET jail with the same code a cell uses, at epair index 100, and measures each direction through the load balancer path and through the internet. Build it for the host and run it there as root; each case is `up:down` in Mbit/s, 0 for none:
+## Direct S3 listener
+
+Set `acr_storage_endpoint` in the host's `host.yaml`, for example `10.67.67.1:7444` (written to `runner.json` as `storage_endpoint`). It must bind the runner's registered private address; empty disables it. The listener registers `runners.grpc_endpoint` and its process instance with the backend and stays unavailable until ordinary volume state and an acknowledged, leased authorization snapshot are applied. Only authenticated kproxy requests reach storage, with SigV4 verified locally.
+
+Plain HTTP gRPC is the default on the private/WireGuard network. Optional `https://IP:port` requires `storage_cert` and `storage_key` with a valid IP SAN and a chain trusted by kproxy. Do not expose the port publicly. No pf reload is required where the VPN interface already permits private traffic. The playbook installs a prebuilt binary; build elsewhere.
+
+## Updates
 
 ```sh
-GOOS=freebsd GOARCH=amd64 go test -c -tags nethost -o agent.test ./internal/agent   # GOARCH=arm64 for an arm64 host
+make all                       # cross-compile angelcloud-runner for FreeBSD
+make deploy HOST=<host>        # back up, install, run the playbook, check service status
+```
+
+`make deploy` defaults to the maintainers' development host; pass `HOST` and `APP`. It installs the binary, the playbook and the kernel module sources, backs up the previous files, and runs `ansible-playbook`. A new binary restarts the runner; running cells keep running. For routine updates use the playbook's `application` tag as above.
+
+## Testing
+
+```sh
+go test ./...
+```
+
+The default suite runs on any platform for logic that does not need FreeBSD. Host-only tests use build tags and must run on the target runner as root:
+
+| Test | What it checks |
+|---|---|
+| `nethost` | Links a throwaway VNET jail at epair index 100 and measures upload/download through the edge path and the internet |
+| `loghost` | Nullfs visibility of `/var/run/log`, combined stdout/stderr, startup EOF behavior, listener replacement, and that no `service.log`/`console.log` is written |
+| `kmodhost` | CPU identity/topology/time counters remain readable; protected sysctls are unavailable only in angelcloud jails; disk visibility with a mounted volume; resource-view behavior for cells, build jails and unrelated jails |
+
+Build and run them on the host:
+
+```sh
+GOOS=freebsd GOARCH=amd64 go test -c -tags nethost -o agent.test ./internal/agent
 NETTEST_HOST=1 NETTEST_CASES=0:0,20:50,50:50 ./agent.test -test.run '^TestNetCapsOnHost$' -test.v
 ```
 
-It removes its jail, anchor, pipes and interface after each case. Index 100 must be free on the runner.
-
-## Checking socket logging on a host
-
-`internal/agent/loghost_test.go` (build tag `loghost`) verifies nullfs visibility of `/var/run/log`, combined stdout and stderr through `daemon -S`, that `daemon -f` lets the jail's startup output reach EOF at once (otherwise `jail -c` never returns to the runner), listener replacement without restarting the workload, and the absence of `service.log` and `console.log`. Give it a throwaway writable clone of a ready runtime root; the test mounts over that clone's `/var/run` and removes its jail and mount afterward.
+The network test removes its jail, anchor, pipes and interface after each case; index 100 must be free. The log test needs a throwaway writable clone of a ready runtime root:
 
 ```sh
 GOOS=freebsd GOARCH=amd64 go test -c -tags loghost -o agent.test ./internal/agent
-ANGEL_LOGHOST_ROOT=/path/to/throwaway-runtime-root ./agent.test -test.run '^TestFreeBSDDaemonSyslogReconnect$' -test.v
+ANGEL_LOGHOST_ROOT=/path/to/throwaway-runtime-root \
+  ./agent.test -test.run '^TestFreeBSDDaemonSyslogReconnect$' -test.v
 ```
 
-## Checking resource hiding on a host
-
-`internal/agent/kmodhost_test.go` creates temporary cell-shaped, build-shaped and unrelated jails. It verifies that CPU identity, topology and time counters remain readable, protected load and memory sysctls are unavailable only in AngelCloud workloads, harmless page-size information remains available, and the policy's denied counter advances. Its disk test additionally needs a throwaway writable clone of a runtime root; it verifies that only a volume mounted below `/srv` is visible:
+The kernel tests:
 
 ```sh
 GOOS=freebsd GOARCH=amd64 go test -c -tags kmodhost -o agent.test ./internal/agent
@@ -215,28 +347,19 @@ sudo ANGEL_KMODHOST=1 ANGEL_KMODHOST_ROOT=/path/to/throwaway-runtime-clone \
   ./agent.test -test.run '^TestDiskVisibilityOnHost$' -test.v
 ```
 
-Use `GOARCH=arm64` on an arm64 runner. The test removes every jail it creates.
+Every host test removes what it creates. Use `GOARCH=arm64` on an arm64 host.
 
-### Direct S3 listener
+## Related repositories
 
-Set `acr_storage_endpoint` in the host's `host.yaml`, for example
-`10.67.67.1:7444`. It must bind the runner's registered private address; empty
-(the default) disables it. The listener registers `runners.grpc_endpoint` and
-its process instance with the backend. It stays unavailable until ordinary
-volume state and an acknowledged, leased authorization snapshot are applied.
-Only authenticated kproxy requests reach storage, with SigV4 verified locally.
+| Repository | Role |
+|---|---|
+| `backend` | Desired state, deployment orchestration, runner gRPC |
+| `kproxy` | Public edge |
+| `kproxy-logs-ingest` | Access-log shipping |
+| `runtimes` | Editable runtime catalog |
+| `frontend` | Console |
+| `docs` | [`runner-grpc.md`](../docs/runner-grpc.md), [`install.md`](../docs/install.md), [`jail-resource-spoofing.md`](../docs/jail-resource-spoofing.md) |
 
-Plain HTTP gRPC is the default on the private/WireGuard network. Optional
-`https://IP:port` requires `acr_storage_cert` and `acr_storage_key` with a valid
-IP SAN and a chain trusted by kproxy. Do not expose the port publicly. No PF
-reload is required where the VPN interface already permits private traffic.
-The playbook installs a prebuilt binary; build elsewhere.
+## License
 
-For routine binary/configuration updates, run
-`ansible-playbook ansible.yaml --tags application`. This applies the prebuilt
-runner and host settings without running kernel-module builds, package installs,
-network setup or PF changes. Run the full playbook only for host provisioning.
-
-Every build jail mounts its service family's persistent cache at
-`/var/cache/angel`. Use the platform setting `runner.build_cache_envs` to point
-build tools at the cache.
+BSD-3-Clause. See [LICENSE](LICENSE).
