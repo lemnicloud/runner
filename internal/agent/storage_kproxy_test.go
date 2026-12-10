@@ -337,8 +337,9 @@ c.copy_object(Bucket='files',Key='copy.txt',CopySource={'Bucket':'files','Key':'
 assert c.get_object(Bucket='files',Key='copy.txt')['Body'].read()==b'storage-hello.txt'
 c.copy_object(Bucket='other',Key='remote.txt',CopySource={'Bucket':'files','Key':'hello.txt'})
 assert c.get_object(Bucket='other',Key='remote.txt')['Body'].read()==b'storage-hello.txt'
-public=opener.open(urllib.request.Request('http://other.tenant.s3.example.com/remote.txt',headers={'Accept-Encoding':'gzip, zstd, br'}))
-assert public.read()==b'storage-hello.txt' and not public.headers.get('Content-Encoding')
+for suffix in ['', '?v=1']:
+ public=opener.open(urllib.request.Request('http://other.tenant.s3.example.com/remote.txt'+suffix,headers={'Accept-Encoding':'gzip, zstd, br'}))
+ assert public.read()==b'storage-hello.txt' and not public.headers.get('Content-Encoding')
 try:
  opener.open('http://files.tenant.s3.example.com/hello.txt')
  raise AssertionError('anonymous private read accepted')

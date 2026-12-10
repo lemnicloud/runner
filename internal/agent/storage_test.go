@@ -174,6 +174,53 @@ func TestStorageDirectLocalAuthorizationAndStreaming(t *testing.T) {
 	}
 }
 
+func TestStoragePublicReadAllowsQueryString(t *testing.T) {
+	server, client, dir := storageTestServer(t)
+	if err := os.WriteFile(dir+"/public.txt", []byte("public"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	policy := proto.Clone(server.latest.Load().state).(*storagev1.PolicyState)
+	policy.Buckets[0].Public = true
+	server.latest.Store(&storagePolicy{state: policy, deadline: time.Now().Add(time.Minute)})
+	token := strings.Repeat("t", 32)
+	for _, test := range []struct{ name, authority, path string }{
+		{"path style", "tenant.s3.example.com", "/files/public.txt"},
+		{"virtual style", "files.tenant.s3.example.com", "/public.txt"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := &storagev1.SignedRequest{Method: http.MethodGet, Authority: test.authority, EscapedPath: test.path, RawQuery: "v=1"}
+			stream, first := storageBegin(t, client, request, storagev1.Operation_OP_GET, token)
+			if first.GetReady() == nil {
+				t.Fatalf("public query read refused: %v", first)
+			}
+			header, err := stream.Recv()
+			if err != nil || header.GetResult().GetStatus() != 200 {
+				t.Fatalf("public query header: %v %v", header, err)
+			}
+			var data []byte
+			for {
+				frame, err := stream.Recv()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if frame.GetEnd() {
+					break
+				}
+				data = append(data, frame.GetData()...)
+			}
+			if string(data) != "public" {
+				t.Fatalf("public query body = %q", data)
+			}
+		})
+	}
+	policy.Buckets[0].Public = false
+	server.latest.Store(&storagePolicy{state: policy, deadline: time.Now().Add(time.Minute)})
+	request := &storagev1.SignedRequest{Method: http.MethodGet, Authority: "tenant.s3.example.com", EscapedPath: "/files/public.txt", RawQuery: "v=1"}
+	if _, first := storageBegin(t, client, request, storagev1.Operation_OP_GET, token); first.GetResult().GetStatus() != 403 {
+		t.Fatalf("private query read accepted: %v", first)
+	}
+}
+
 type isStorageBody struct {
 	execute, end bool
 	data         []byte
