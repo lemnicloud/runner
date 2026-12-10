@@ -831,8 +831,42 @@ func (a *Agent) reconcileQuotas(snap *api.WatchResponse) {
 	}
 }
 
+// treesToPromote lists the checkout datasets to promote before a drop. A newer release can
+// still be a clone of an older one, for example when two deploys overlap; until the
+// current tree is promoted, the older release's dataset cannot be destroyed. A tree is
+// promoted only for a service that has a pending drop, and only once per pass.
+func treesToPromote(drops []api.RepoDrop, repos []api.Repo, cells []api.Cell) []api.Release {
+	dropping := map[string]bool{}
+	for _, d := range drops {
+		dropping[d.ServiceID] = true
+	}
+	seen := map[string]bool{}
+	var out []api.Release
+	add := func(namespaceID, serviceID, treeID string) {
+		if treeID == "" || !dropping[serviceID] {
+			return
+		}
+		key := namespaceID + "\x00" + serviceID + "\x00" + treeID
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, api.Release{ID: treeID, NamespaceID: namespaceID, ServiceID: serviceID})
+	}
+	for _, r := range repos {
+		add(r.NamespaceID, r.ServiceID, r.TreeID)
+	}
+	for _, c := range cells {
+		add(c.NamespaceID, c.ServiceID, c.TreeID)
+	}
+	return out
+}
+
 // reconcileDrops destroys the release datasets the backend has marked, and only those.
 func (a *Agent) reconcileDrops(ctx context.Context, snap *api.WatchResponse) {
+	for _, rel := range treesToPromote(snap.Drops, snap.Repos, snap.Cells) {
+		a.promoteRelease(rel)
+	}
 	for _, d := range snap.Drops {
 		existed := zfsExists(a.releaseDataset(d.NamespaceID, d.ServiceID, d.ID))
 		if !a.destroyReleaseDataset(api.Release{ID: d.ID, NamespaceID: d.NamespaceID, ServiceID: d.ServiceID}) {
