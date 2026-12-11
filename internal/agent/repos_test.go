@@ -32,6 +32,19 @@ func TestTreesToPromoteForDrops(t *testing.T) {
 	}
 }
 
+func TestBlockedDropsKeyedByNamespaceAndService(t *testing.T) {
+	blocked := blockedDrops([]api.Release{
+		{ID: "r1", NamespaceID: "ns1", ServiceID: "svc1"},
+		{ID: "r2", NamespaceID: "ns1", ServiceID: "svc1"},
+	})
+	if len(blocked) != 1 || !blocked["ns1\x00svc1"] {
+		t.Fatalf("blockedDrops() = %v, want only ns1/svc1", blocked)
+	}
+	if blockedDrops(nil) == nil || len(blockedDrops(nil)) != 0 {
+		t.Fatalf("blockedDrops(nil) = %v, want empty", blockedDrops(nil))
+	}
+}
+
 func TestTreesToPromoteWithoutDropsOrTrees(t *testing.T) {
 	if got := treesToPromote(nil, []api.Repo{{NamespaceID: "ns", ServiceID: "svc", TreeID: "r1"}}, nil); len(got) != 0 {
 		t.Fatalf("trees promoted without a drop: %+v", got)

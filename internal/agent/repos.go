@@ -701,19 +701,28 @@ func (a *Agent) createReleaseDataset(rel api.Release) error {
 }
 
 // promoteRelease lets the previous release's dataset be destroyed on its own once this
-// clone no longer depends on it.
-func (a *Agent) promoteRelease(rel api.Release) {
+// clone no longer depends on it. It reports whether the checkout is safe to leave
+// unpromoted: not a clone, already promoted, or the dataset is already gone. When
+// promotion was needed but failed, the caller must not destroy any release of the
+// service this pass, or the destroy can take this clone with it.
+func (a *Agent) promoteRelease(rel api.Release) bool {
 	ds := a.releaseDataset(rel.NamespaceID, rel.ServiceID, rel.ID)
+	if !zfsExists(ds) {
+		return true
+	}
 	out, err := run("zfs", "get", "-Hp", "-o", "value", "origin", ds)
 	if err != nil {
-		return
+		a.log.Error("reading checkout origin", "release", rel.ID, "error", err)
+		return false
 	}
 	if origin := strings.TrimSpace(out); origin == "" || origin == "-" {
-		return
+		return true
 	}
 	if _, err := run("zfs", "promote", ds); err != nil {
 		a.log.Error("promoting checkout", "release", rel.ID, "error", err)
+		return false
 	}
+	return true
 }
 
 // destroyReleaseDataset removes a release's checkout. It reports whether the dataset is gone.
@@ -862,12 +871,30 @@ func treesToPromote(drops []api.RepoDrop, repos []api.Repo, cells []api.Cell) []
 	return out
 }
 
+// blockedDrops maps each service whose current checkout failed to promote to true.
+// Destroying an old release then could destroy the clone with it, so its drops wait
+// for a later pass.
+func blockedDrops(failed []api.Release) map[string]bool {
+	blocked := map[string]bool{}
+	for _, rel := range failed {
+		blocked[rel.NamespaceID+"\x00"+rel.ServiceID] = true
+	}
+	return blocked
+}
+
 // reconcileDrops destroys the release datasets the backend has marked, and only those.
 func (a *Agent) reconcileDrops(ctx context.Context, snap *api.WatchResponse) {
+	var failed []api.Release
 	for _, rel := range treesToPromote(snap.Drops, snap.Repos, snap.Cells) {
-		a.promoteRelease(rel)
+		if !a.promoteRelease(rel) {
+			failed = append(failed, rel)
+		}
 	}
+	blocked := blockedDrops(failed)
 	for _, d := range snap.Drops {
+		if blocked[d.NamespaceID+"\x00"+d.ServiceID] {
+			continue
+		}
 		existed := zfsExists(a.releaseDataset(d.NamespaceID, d.ServiceID, d.ID))
 		if !a.destroyReleaseDataset(api.Release{ID: d.ID, NamespaceID: d.NamespaceID, ServiceID: d.ServiceID}) {
 			continue
