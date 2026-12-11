@@ -1,1 +1,4 @@
 /angelcloud-runner
+/local.mk
+*.test
+.DS_Store
