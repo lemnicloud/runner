@@ -1,6 +1,6 @@
 #!/bin/sh
-# Moves one namespace's existing datasets under encrypted roots. Steps and order are in the
-# docs repository's encryption.md: stop the namespace's services and the runner first.
+# Moves one namespace's existing datasets under encrypted roots (ZFS aes-256-gcm, raw key).
+# Stop the namespace's services and the runner first.
 #
 #   encrypt-namespace.sh move     <zfs prefix> <namespace> <command that prints the raw key>
 #   encrypt-namespace.sh rollback <zfs prefix> <namespace>
