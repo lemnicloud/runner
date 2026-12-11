@@ -31,7 +31,7 @@
     acr_dist_site: https://download.freebsd.org/releases
     acr_kmod_version: "5"
     acr_kmod_dir: "{{ acr_root }}/data/kmod"
-    # Jails see their own CPUs, memory and swap (docs/jail-resource-spoofing.md). Installs
+    # Jails see their own CPUs, memory and swap (README.md, Kernel resource policy). Installs
     # KKERNEL from the host's kkernel pkg repository and boots it by default; set it in
     # host.yaml. The runner uses the view whenever KKERNEL runs and carries on without it
     # on the stock kernel.

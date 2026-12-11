@@ -1,7 +1,7 @@
 # Builds FreeBSD-kernel-kkernel (kmod/freebsd) for the latest patch level of each
 # supported FreeBSD release and publishes it as a pkg repository on R2, served at
 # https://packages.angelbase.ai.id/kkernel/${ABI}. Runners install it beside the
-# stock kernel and boot it by default (docs/deploy.md).
+# stock kernel and boot it by default (README.md, Kernel resource policy).
 #
 # Repository variables: R2_URL (S3 API endpoint), R2_BUCKET, R2_ACCESS_KEY.
 # Repository secret: R2_SECRET_KEY.

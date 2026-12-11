@@ -26,11 +26,11 @@ func TestGRPCConfig(t *testing.T) {
 	if _, err := LoadConfig(path); err == nil {
 		t.Fatal("a runner without grpc_target was accepted")
 	}
-	write(`{"backend_url":"http://127.0.0.1:3000","name":"vm1","grpc_target":"10.67.67.1:7443"}`)
+	write(`{"backend_url":"http://127.0.0.1:3000","name":"vm1","grpc_target":"10.0.0.10:7443"}`)
 	if cfg, err := LoadConfig(path); err != nil || !cfg.GRPCPlaintext {
 		t.Fatal("omitted transport must default to plaintext", err)
 	}
-	write(`{"backend_url":"http://127.0.0.1:3000","name":"vm1","grpc_target":"10.67.67.1:7443","grpc_plaintext":false}`)
+	write(`{"backend_url":"http://127.0.0.1:3000","name":"vm1","grpc_target":"10.0.0.10:7443","grpc_plaintext":false}`)
 	if cfg, err := LoadConfig(path); err != nil || cfg.GRPCPlaintext {
 		t.Fatal("explicit TLS selection was lost", err)
 	} else {
