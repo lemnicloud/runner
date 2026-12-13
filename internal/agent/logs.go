@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	mathrand "math/rand"
 	"net"
@@ -124,9 +125,11 @@ func newLogCapture(ctx context.Context, log *slog.Logger) *logCapture {
 		copy(nonce, binary)
 	}
 	l := &logCapture{
-		ctx:         ctx,
-		log:         log,
-		client:      &http.Client{},
+		ctx: ctx,
+		log: log,
+		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
 		boot:        hex.EncodeToString(nonce),
 		wake:        make(chan struct{}, 1),
 		reconfigure: make(chan struct{}, 1),
@@ -381,6 +384,13 @@ func (l *logCapture) takeBatch() (int, []queuedLog) {
 	}
 	l.queueLines -= n
 	l.queueBytes -= size
+	// Enqueue notifications coalesce. Keep draining a backlog after a burst.
+	if l.queueLines >= maxLogBatchEntries || l.queueBytes >= maxLogBatchBytes {
+		select {
+		case l.wake <- struct{}{}:
+		default:
+		}
+	}
 	l.queueEntries.Store(int64(l.queueLines))
 	l.queueSize.Store(int64(l.queueBytes))
 	return account, batch
@@ -389,7 +399,8 @@ func (l *logCapture) takeBatch() (int, []queuedLog) {
 func (l *logCapture) uploadLoop() {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	var failed []queuedLog
+	var failed []byte
+	var failedCount int
 	var failedAccount int
 	backoff := time.Second
 	for {
@@ -401,25 +412,27 @@ func (l *logCapture) uploadLoop() {
 			case <-l.wake:
 			case <-l.reconfigure:
 			}
-			failedAccount, failed = l.takeBatch()
-			if len(failed) == 0 {
+			account, batch := l.takeBatch()
+			if len(batch) == 0 {
 				continue
 			}
+			failedAccount, failedCount = account, len(batch)
+			failed = encodeLogBatch(batch)
 		}
 		base := l.configuredURL()
 		if base == "" {
-			l.disabledDrops.Add(uint64(len(failed)))
+			l.disabledDrops.Add(uint64(failedCount))
 			failed = nil
 			backoff = time.Second
 			continue
 		}
-		if err := l.upload(base, failedAccount, failed); err == nil {
+		if err := l.uploadPayload(base, failedAccount, failed); err == nil {
 			failed = nil
 			backoff = time.Second
 			continue
 		} else if errors.Is(err, errLogsRejected) {
 			// Retrying a batch VictoriaLogs refuses would hold back every log behind it.
-			l.rejectedDrops.Add(uint64(len(failed)))
+			l.rejectedDrops.Add(uint64(failedCount))
 			l.warn("dropping service logs", err)
 			failed = nil
 			continue
@@ -447,12 +460,21 @@ func (l *logCapture) uploadLoop() {
 	}
 }
 
-func (l *logCapture) upload(base string, account int, batch []queuedLog) error {
+func encodeLogBatch(batch []queuedLog) []byte {
 	var body bytes.Buffer
+	size := 0
+	for _, q := range batch {
+		size += len(q.line) + 1
+	}
+	body.Grow(size)
 	for _, q := range batch {
 		body.Write(q.line)
 		body.WriteByte('\n')
 	}
+	return body.Bytes()
+}
+
+func (l *logCapture) uploadPayload(base string, account int, payload []byte) error {
 	endpoint, err := url.Parse(base + "/insert/jsonline")
 	if err != nil {
 		return err
@@ -466,7 +488,7 @@ func (l *logCapture) upload(base string, account int, batch []queuedLog) error {
 	endpoint.RawQuery = query.Encode()
 	ctx, cancel := context.WithTimeout(l.ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
@@ -478,6 +500,7 @@ func (l *logCapture) upload(base string, account int, batch []queuedLog) error {
 		return err
 	}
 	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
 	if res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusRequestTimeout && res.StatusCode != http.StatusTooManyRequests {
 		return fmt.Errorf("%w: %s", errLogsRejected, res.Status)
 	}

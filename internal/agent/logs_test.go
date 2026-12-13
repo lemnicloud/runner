@@ -277,7 +277,7 @@ func TestUploadUsesVictoriaLogsJSONLineParameters(t *testing.T) {
 	}))
 	defer server.Close()
 	l := testLogCapture()
-	if err := l.upload(server.URL, 7, []queuedLog{{line: []byte(`{"_msg":"one"}`)}, {line: []byte(`{"_msg":"two"}`)}}); err != nil {
+	if err := l.uploadPayload(server.URL, 7, encodeLogBatch([]queuedLog{{line: []byte(`{"_msg":"one"}`)}, {line: []byte(`{"_msg":"two"}`)}})); err != nil {
 		t.Fatal(err)
 	}
 	if body != "{\"_msg\":\"one\"}\n{\"_msg\":\"two\"}\n" {
@@ -300,7 +300,7 @@ func TestUploadCancellation(t *testing.T) {
 	l := testLogCapture()
 	l.ctx = ctx
 	done := make(chan error, 1)
-	go func() { done <- l.upload(server.URL, 1, []queuedLog{{line: []byte(`{}`)}}) }()
+	go func() { done <- l.uploadPayload(server.URL, 1, []byte("{}\n")) }()
 	<-started
 	cancel()
 	select {
@@ -435,5 +435,38 @@ func TestLogQueueIsFairBetweenTenants(t *testing.T) {
 	second, _ := l.takeBatch()
 	if first == second {
 		t.Fatalf("tenants didn't take turns: %d then %d", first, second)
+	}
+}
+
+func TestLogBurstKeepsFullBatchesAwake(t *testing.T) {
+	l := testLogCapture()
+	l.configure("http://logs")
+	for range 2 * maxLogBatchEntries {
+		l.enqueue([]byte("{}"), 1)
+	}
+	for range 2 {
+		select {
+		case <-l.wake:
+		default:
+			t.Fatal("full batch left waiting for the timer")
+		}
+		if _, batch := l.takeBatch(); len(batch) != maxLogBatchEntries {
+			t.Fatalf("batch size %d", len(batch))
+		}
+	}
+}
+
+func TestUploadDeclinesRedirect(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/insert/jsonline" {
+			t.Error("followed log redirect")
+			return
+		}
+		http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+	l := newLogCapture(t.Context(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err := l.uploadPayload(server.URL, 1, []byte("{}\n")); err == nil {
+		t.Fatal("redirect acknowledged as delivery")
 	}
 }
