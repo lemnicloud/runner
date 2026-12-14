@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"sync"
@@ -55,7 +56,7 @@ func (a *Agent) executeWithVolume(ctx context.Context, offer api.FileOffer, uplo
 	req := offer.Request
 	switch req.Op {
 	case "list":
-		if req.MaxKeys > 0 || req.Recursive || req.Prefix != "" || req.Delimiter != "" {
+		if req.EmptyPage || req.MaxKeys > 0 || req.Recursive || req.Prefix != "" || req.Delimiter != "" {
 			return fs.listKeys(ctx, req)
 		}
 		return fs.list(ctx, req)
@@ -95,12 +96,16 @@ func (a *Agent) executeWithVolume(ctx context.Context, offer api.FileOffer, uplo
 		})
 	case "abort":
 		return a.withUploadLock(ctx, offer.Volume, req, func() (api.FileResponse, error) {
-			return fileResult(fs.abortMultipart(req.UploadID)), nil
+			err := fs.abortMultipart(req.UploadID)
+			if errors.Is(err, os.ErrNotExist) {
+				return api.FileResponse{}, &multipartError{"NoSuchUpload", failFile(404, "Upload not found.")}
+			}
+			return fileResult(err), nil
 		})
 	case "list-parts":
-		return fs.listParts(req.UploadID)
+		return fs.listParts(req)
 	case "list-uploads":
-		return fs.listUploads()
+		return fs.listUploads(ctx, req)
 	case "read":
 		file, e := fs.read(req.Path)
 		if e != nil {

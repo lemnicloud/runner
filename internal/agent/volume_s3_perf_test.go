@@ -3,9 +3,11 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -209,4 +211,79 @@ func TestCheckMountedFrom(t *testing.T) {
 	if err := checkMountedFrom(f, fsType, source+"x"); !errors.Is(err, errNotMounted) {
 		t.Fatalf("wrong source: %v", err)
 	}
+}
+
+func TestListKeysSparseAndExactPages(t *testing.T) {
+	f, dir := fileFixture(t)
+	for i := range 300 {
+		mustFile(t, os.Mkdir(fmt.Sprintf("%s/d%03d", dir, i), 0755))
+	}
+	for _, name := range []string{"a", "z"} {
+		mustFile(t, os.WriteFile(dir+"/"+name, nil, 0644))
+	}
+	ctx := context.Background()
+	first, err := f.listKeys(ctx, api.FileRequest{MaxKeys: 1})
+	mustFile(t, err)
+	if first.Next != "a" {
+		t.Fatal(first)
+	}
+	last, err := f.listKeys(ctx, api.FileRequest{MaxKeys: 1, Cursor: first.Next})
+	mustFile(t, err)
+	if len(last.Entries) != 1 || last.Entries[0].Name != "z" || last.Next != "" {
+		t.Fatal(last)
+	}
+	page, err := f.listKeys(ctx, api.FileRequest{MaxKeys: 300, Prefix: "d", Delimiter: "/"})
+	mustFile(t, err)
+	if len(page.Entries) != 300 || page.Next != "" {
+		t.Fatal(len(page.Entries), page.Next)
+	}
+}
+
+func BenchmarkListKeysWideDirectory(b *testing.B) {
+	dir := b.TempDir()
+	f, err := openVolumeFS(dir, -1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.root.Close()
+	for i := range 10000 {
+		if err := os.WriteFile(fmt.Sprintf("%s/k%05d", dir, i), nil, 0644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	req := api.FileRequest{MaxKeys: 100, Cursor: "k04999"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		page, err := f.listKeys(context.Background(), req)
+		if err != nil || page.Next != "k05099" {
+			b.Fatal(page.Next, err)
+		}
+	}
+}
+
+func BenchmarkConcurrentPartUploads(b *testing.B) {
+	f, err := openVolumeFS(b.TempDir(), -1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.root.Close()
+	upload, err := f.createMultipart("large")
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := strings.Repeat("x", 5<<20)
+	var worker atomic.Int64
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		req := api.FileRequest{UploadID: upload.UploadID, PartNumber: int(worker.Add(1)), Path: "large"}
+		for pb.Next() {
+			if _, err := f.writePart(context.Background(), req, strings.NewReader(payload)); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
 }

@@ -294,7 +294,7 @@ func (s *storageServer) Execute(stream grpc.BidiStreamingServer[storagev1.Storag
 		return sendStorageResult(stream, api.FileResponse{Status: 200})
 	}
 	if plan.Operation == storagev1.Operation_OP_GET || copySource {
-		return s.download(ctx, stream, offer, plan, !copySource)
+		return s.download(ctx, stream, offer, plan, !copySource, req.Header)
 	}
 	var body io.Reader
 	if offer.Request.Op == "upload" || offer.Request.Op == "part" {
@@ -330,10 +330,17 @@ func (s *storageServer) Execute(stream grpc.BidiStreamingServer[storagev1.Storag
 		if errors.Is(err, s3auth.ErrChecksum) {
 			return fail(400, "BadDigest")
 		}
+		var multipart *multipartError
+		if errors.As(err, &multipart) {
+			return fail(fileResult(err).Status, multipart.code)
+		}
 		resp = fileResult(err)
 	}
 	if plan.Operation == storagev1.Operation_OP_HEAD && resp.Content != "file" && resp.Status < 400 {
 		resp.Status = 404
+	}
+	if plan.Operation == storagev1.Operation_OP_HEAD && resp.Status == 200 {
+		resp.Status = readCondition(req.Header, resp.ETag, resp.Modified)
 	}
 	if resp.Status == 0 {
 		resp.Status = 200
@@ -472,7 +479,7 @@ func (r *storageDecoded) Read(p []byte) (int, error) {
 	}
 	return n, e
 }
-func (s *storageServer) download(ctx context.Context, stream grpc.BidiStreamingServer[storagev1.StorageRequest, storagev1.StorageResponse], offer api.FileOffer, plan s3auth.Plan, count bool) error {
+func (s *storageServer) download(ctx context.Context, stream grpc.BidiStreamingServer[storagev1.StorageRequest, storagev1.StorageResponse], offer api.FileOffer, plan s3auth.Plan, count bool, headers http.Header) error {
 	fs, release, err := s.prepare(ctx, offer, lockShared)
 	if err != nil {
 		return sendStorageResult(stream, fileResult(err))
@@ -497,10 +504,15 @@ func (s *storageServer) download(ctx context.Context, stream grpc.BidiStreamingS
 	}
 	total := st.Size()
 	counter := s.counter(findStorageBucket(s.latest.Load().state, plan.Namespace, plan.Bucket))
+	etag, _ := fs.etagForOpen(offer.Request.Path, file)
+	if plan.Operation == storagev1.Operation_OP_GET {
+		if status := readCondition(headers, etag, st.ModTime()); status != 200 {
+			return sendStorageResult(stream, api.FileResponse{Status: status, ETag: etag, Modified: st.ModTime()})
+		}
+	}
 	if plan.Range && (total == 0 || offer.Request.Offset >= total) {
 		return stream.Send(&storagev1.StorageResponse{Body: &storagev1.StorageResponse_Result{Result: &storagev1.Result{Status: 416, Code: "InvalidRange", TotalSize: total}}})
 	}
-	etag, _ := fs.etagForOpen(offer.Request.Path, file)
 	size := downloadSize(total, offer.Request.Offset, offer.Request.Length)
 	result := &storagev1.Result{Status: 200, Size: size, TotalSize: total, Offset: offer.Request.Offset, Etag: etag, ModifiedUnixMs: st.ModTime().UnixMilli()}
 	if plan.Range {
@@ -546,7 +558,7 @@ func sendStorageResult(stream grpc.BidiStreamingServer[storagev1.StorageRequest,
 		out.Entries = append(out.Entries, &storagev1.Entry{Name: e.Name, Type: e.Type, Size: e.Size, ModifiedUnixMs: e.Modified.UnixMilli()})
 	}
 	for _, p := range r.Parts {
-		out.Parts = append(out.Parts, &storagev1.Part{Number: int32(p.Number), Etag: p.ETag})
+		out.Parts = append(out.Parts, &storagev1.Part{Number: int32(p.Number), Etag: p.ETag, Size: p.Size, ModifiedUnixMs: p.ModifiedUnixMs})
 	}
 	return stream.Send(&storagev1.StorageResponse{Body: &storagev1.StorageResponse_Result{Result: out}})
 }
@@ -560,6 +572,8 @@ func storageErrorCode(status int) string {
 		return "NoSuchKey"
 	case 409:
 		return "Conflict"
+	case 412:
+		return "PreconditionFailed"
 	case 416:
 		return "InvalidRange"
 	case 429:
@@ -617,4 +631,37 @@ func (r *storageCountingReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	r.counter.Add(uint64(n))
 	return n, err
+}
+
+// ETag conditions take precedence over their corresponding date conditions.
+// HTTP dates have second precision, even when the volume stores nanoseconds.
+func readCondition(h http.Header, etag string, modified time.Time) int {
+	matches := func(value string, weak bool) bool {
+		for _, tag := range strings.Split(value, ",") {
+			tag = strings.TrimSpace(tag)
+			if weak {
+				tag = strings.TrimPrefix(tag, "W/")
+			}
+			if tag == "*" || tag == `"`+etag+`"` {
+				return true
+			}
+		}
+		return false
+	}
+	modified = modified.Truncate(time.Second)
+	if value := h.Get("If-Match"); value != "" {
+		if !matches(value, false) {
+			return 412
+		}
+	} else if t, err := http.ParseTime(h.Get("If-Unmodified-Since")); err == nil && modified.After(t) {
+		return 412
+	}
+	if value := h.Get("If-None-Match"); value != "" {
+		if matches(value, true) {
+			return 304
+		}
+	} else if t, err := http.ParseTime(h.Get("If-Modified-Since")); err == nil && !modified.After(t) {
+		return 304
+	}
+	return 200
 }

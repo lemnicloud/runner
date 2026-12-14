@@ -98,3 +98,28 @@ func TestStoredETagInvalidatedByExternalEdit(t *testing.T) {
 		t.Fatal("external edit retained stale MD5")
 	}
 }
+
+func TestMultipartFailedRetryPreservesCommittedPart(t *testing.T) {
+	f, _ := fileFixture(t)
+	ctx := context.Background()
+	upload, err := f.createMultipart("object")
+	mustFile(t, err)
+	req := api.FileRequest{UploadID: upload.UploadID, Path: "object", PartNumber: 1}
+	original, err := f.writePart(ctx, req, strings.NewReader("first"))
+	mustFile(t, err)
+	if _, err = f.writePart(ctx, req, &failingFileReader{err: io.ErrUnexpectedEOF}); err == nil {
+		t.Fatal("failed retry succeeded")
+	}
+	page, err := f.listParts(req)
+	mustFile(t, err)
+	if len(page.Parts) != 1 || page.Parts[0].ETag != original.ETag || page.Parts[0].Size != 5 || page.Parts[0].ModifiedUnixMs <= 0 {
+		t.Fatal(page)
+	}
+	req.Parts = page.Parts
+	staged, err := f.assembleMultipart(ctx, req)
+	mustFile(t, err)
+	defer staged.discard()
+	if staged.size != 5 {
+		t.Fatal(staged.size)
+	}
+}

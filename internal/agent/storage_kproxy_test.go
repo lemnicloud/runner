@@ -307,7 +307,22 @@ for key in ['hello.txt','folder/a:b+c=@.txt','unicode/日本語.txt']:
  assert response['Body'].read()==data
  ranged=c.get_object(Bucket='files',Key=key,Range='bytes=1-3')
  assert ranged['ResponseMetadata']['HTTPStatusCode']==206 and ranged['Body'].read()==data[1:4]
-assert len(c.list_objects_v2(Bucket='files')['Contents'])==3
+def expect_error(status,code,fn,**kwargs):
+ try:
+  fn(**kwargs)
+  raise AssertionError('expected '+str(status))
+ except c.exceptions.ClientError as error:
+  assert error.response['ResponseMetadata']['HTTPStatusCode']==status,error
+  if code: assert error.response['Error']['Code']==code,error
+for fn in [c.get_object,c.head_object]:
+ expect_error(304,None,fn,Bucket='files',Key=key,IfNoneMatch=head['ETag'])
+ expect_error(412,None,fn,Bucket='files',Key=key,IfMatch='"wrong"')
+ expect_error(304,None,fn,Bucket='files',Key=key,IfModifiedSince=head['LastModified'])
+for fn in [c.list_objects,c.list_objects_v2]:
+ page=fn(Bucket='files',MaxKeys=3)
+ assert len(page['Contents'])==3 and not page['IsTruncated'] and 'NextContinuationToken' not in page and 'NextMarker' not in page,page
+ empty=fn(Bucket='files',MaxKeys=0)
+ assert empty['MaxKeys']==0 and not empty['IsTruncated'] and not empty.get('Contents'),empty
 v=s.create_client('s3',endpoint_url='http://tenant.s3.example.com',aws_access_key_id='access',aws_secret_access_key='secret-key',region_name='us-east-1',config=Config(signature_version='s3v4',proxies={'http':os.environ['S3_TEST_PROXY']},s3={'addressing_style':'virtual'},retries={'max_attempts':0},connect_timeout=5,read_timeout=15))
 v.put_object(Bucket='files',Key='.well-known/secret.txt',Body=b'actual-object')
 assert v.get_object(Bucket='files',Key='.well-known/secret.txt')['Body'].read()==b'actual-object'
@@ -351,13 +366,26 @@ parts=[]
 for number,data in [(1,b'A'*(5*1024*1024)),(2,b'last')]:
  r=c.upload_part(Bucket='files',Key='large.bin',UploadId=u,PartNumber=number,Body=data)
  parts.append({'PartNumber':number,'ETag':r['ETag']})
-assert len(c.list_parts(Bucket='files',Key='large.bin',UploadId=u)['Parts'])==2
+args=dict(Bucket='files',Key='large.bin',UploadId=u)
+first=c.list_parts(**args,MaxParts=1)
+assert first['IsTruncated'] and first['Parts'][0]['Size']==5*1024*1024 and first['Parts'][0]['LastModified'],first
+second=c.list_parts(**args,MaxParts=1,PartNumberMarker=first['NextPartNumberMarker'])
+assert not second['IsTruncated'] and second['Parts'][0]['Size']==4 and second['Parts'][0]['PartNumber']==2,second
+expect_error(400,'InvalidPart',c.complete_multipart_upload,**args,MultipartUpload={'Parts':[dict(PartNumber=1,ETag='"wrong"')]})
+expect_error(400,'InvalidPartOrder',c.complete_multipart_upload,**args,MultipartUpload={'Parts':[parts[0],parts[0]]})
+expect_error(400,'EntityTooSmall',c.complete_multipart_upload,**args,MultipartUpload={'Parts':[parts[1],dict(PartNumber=3,ETag='"wrong"')]})
 c.complete_multipart_upload(Bucket='files',Key='large.bin',UploadId=u,MultipartUpload={'Parts':parts})
 assert c.get_object(Bucket='files',Key='large.bin')['Body'].read()==b'A'*(5*1024*1024)+b'last'
 with open(os.environ['S3_TEST_PRESIGNED_FILE'],'w') as file:
  file.write(c.generate_presigned_url('get_object',Params={'Bucket':'files','Key':'large.bin'},ExpiresIn=60))
 u=c.create_multipart_upload(Bucket='files',Key='abort.bin')['UploadId']
-assert any(x['UploadId']==u for x in c.list_multipart_uploads(Bucket='files')['Uploads'])
+other=c.create_multipart_upload(Bucket='files',Key='abort.bin')['UploadId']
+first=c.list_multipart_uploads(Bucket='files',Prefix='abort',MaxUploads=1)
+assert first['IsTruncated'] and first['Uploads'][0]['Initiated'],first
+second=c.list_multipart_uploads(Bucket='files',Prefix='abort',MaxUploads=1,KeyMarker=first['NextKeyMarker'],UploadIdMarker=first['NextUploadIdMarker'])
+assert not second['IsTruncated'] and {first['Uploads'][0]['UploadId'],second['Uploads'][0]['UploadId']}=={u,other},second
+c.abort_multipart_upload(Bucket='files',Key='abort.bin',UploadId=other)
+expect_error(404,'NoSuchUpload',c.list_parts,Bucket='files',Key='abort.bin',UploadId=other)
 c.abort_multipart_upload(Bucket='files',Key='abort.bin',UploadId=u)
 result=c.delete_objects(Bucket='files',Delete={'Objects':[{'Key':'hello.txt'},{'Key':'copy.txt'}]})
 assert len(result['Deleted'])==2,result

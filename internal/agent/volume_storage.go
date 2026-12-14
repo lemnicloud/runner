@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"container/heap"
 	"context"
 	"crypto/md5"
 	"crypto/sha256"
@@ -11,7 +12,7 @@ import (
 	"os"
 	"path"
 	"slices"
-	"sort"
+
 	"strconv"
 	"strings"
 	"time"
@@ -152,150 +153,161 @@ func (f *volumeFS) deleteMany(ctx context.Context, paths []string) (api.FileResp
 // listKeys lists objects for S3, in S3 key order, after req.Cursor (the last key or common
 // prefix of the previous page).
 //
-// Keys sort as whole strings, so a directory sorts as its name plus "/": "a-b" comes before
-// "a/x" because '-' is below '/'. Each directory is sorted that way before it is walked.
-// A directory whose keys all sort at or before the cursor is skipped unread, and the walk
-// starts at the deepest directory the prefix names, so a page costs about its own size plus
-// the directories on the path to the cursor, not the whole volume.
+// Start at the deepest directory named by the prefix and skip subtrees before
+// the cursor. Each visited directory is scanned in batches. Only a matching
+// file or common prefix beyond the page proves there is another page.
 func (f *volumeFS) listKeys(ctx context.Context, req api.FileRequest) (api.FileResponse, error) {
-	maxKeys := req.MaxKeys
-	if maxKeys <= 0 || maxKeys > 1000 {
-		maxKeys = 1000
+	resp := api.FileResponse{Status: 200}
+	if req.EmptyPage {
+		return resp, nil
 	}
-	var entries []api.FileEntry
-	truncated := false
-	full := func() bool {
-		if len(entries) >= maxKeys {
-			truncated = true
-			return true
+	limit := pageSize(req)
+	add := func(entry api.FileEntry) error {
+		if len(resp.Entries) == limit {
+			resp.Next = resp.Entries[limit-1].Name
+			return errListFull
 		}
-		return false
+		resp.Entries = append(resp.Entries, entry)
+		return nil
 	}
-	var walk func(dir *os.File, rel string) error
-	walk = func(dir *os.File, rel string) error {
-		names, err := sortedEntries(dir)
-		if err != nil {
-			return err
-		}
-		for _, e := range names {
-			if err := ctx.Err(); err != nil {
+	var walk func(*os.File, string) error
+	walk = func(dir *os.File, base string) error {
+		after := ""
+		for {
+			names, more, err := directoryPage(ctx, dir, base, after, req, max(256, limit+1-len(resp.Entries)))
+			if err != nil {
 				return err
 			}
-			key := e.name
-			if rel != "" {
-				key = rel + "/" + e.name
-			}
-			if e.dir {
-				common := key + "/"
-				if req.Prefix != "" && !strings.HasPrefix(common, req.Prefix) && !strings.HasPrefix(req.Prefix, common) {
-					continue
+			for _, entry := range names {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
-				if req.Delimiter == "/" && (req.Prefix == "" || strings.HasPrefix(common, req.Prefix)) {
-					if common > req.Cursor {
-						entries = append(entries, api.FileEntry{Name: common, Type: "prefix"})
-						if full() {
-							return errListFull
+				key := entry.Name
+				name := strings.TrimPrefix(key, base)
+				if entry.Type == "prefix" {
+					if req.Delimiter == "/" {
+						if err := add(entry); err != nil {
+							return err
 						}
+						continue
+					}
+					child, err := openDirAt(dir, strings.TrimSuffix(name, "/"))
+					if err != nil {
+						continue
+					}
+					err = walk(child, key)
+					child.Close()
+					if err != nil {
+						return err
 					}
 					continue
 				}
-				// Every key below sorts after common. If the cursor is past common and not
-				// inside it, it is past all of them.
-				if req.Cursor >= common && !strings.HasPrefix(req.Cursor, common) {
+				st, err := statAt(dir, name)
+				if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
 					continue
 				}
-				child, err := openDirAt(dir, e.name)
-				if err != nil {
-					continue
-				}
-				err = walk(child, key)
-				child.Close()
-				if err != nil {
+				entry.Size = st.Size
+				entry.Modified = time.Unix(st.Mtim.Sec, st.Mtim.Nsec)
+				if err := add(entry); err != nil {
 					return err
 				}
-				continue
 			}
-			if key <= req.Cursor || (req.Prefix != "" && !strings.HasPrefix(key, req.Prefix)) {
-				continue
+			if !more {
+				return nil
 			}
-			s, err := statAt(dir, e.name)
-			if err != nil || s.Mode&unix.S_IFMT != unix.S_IFREG {
-				continue
-			}
-			entries = append(entries, api.FileEntry{Name: key, Type: "file", Size: s.Size, Modified: time.Unix(s.Mtim.Sec, s.Mtim.Nsec)})
-			if full() {
-				return errListFull
+			// Empty subdirectories or disappearing files can leave the page short.
+			after = names[len(names)-1].Name
+			if _, err := dir.Seek(0, io.SeekStart); err != nil {
+				return err
 			}
 		}
-		return nil
 	}
 	start, rel, err := f.prefixDir(req.Prefix)
 	if err != nil {
 		return api.FileResponse{}, err
 	}
 	if start != nil {
-		err = walk(start, rel)
-		start.Close()
-		if err != nil && !errors.Is(err, errListFull) {
+		defer start.Close()
+		if rel != "" {
+			rel += "/"
+		}
+		if err = walk(start, rel); err != nil && !errors.Is(err, errListFull) {
 			return api.FileResponse{}, err
 		}
 	}
-	resp := api.FileResponse{Status: 200, Entries: entries, Total: len(entries)}
-	if truncated && len(entries) > 0 {
-		resp.Next = entries[len(entries)-1].Name
-	}
+	resp.Total = len(resp.Entries)
 	return resp, nil
 }
 
-type listEntry struct {
-	name string
-	dir  bool
+func pageSize(req api.FileRequest) int {
+	if req.MaxKeys <= 0 || req.MaxKeys > 1000 {
+		return 1000
+	}
+	return req.MaxKeys
 }
 
-// sortedEntries reads a directory's regular files and subdirectories in S3 key order, leaving
-// out internal names. Types come from the directory entries; only an entry whose type the
-// filesystem didn't record is stat'ed.
-func sortedEntries(dir *os.File) ([]listEntry, error) {
-	all, err := dir.ReadDir(-1)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]listEntry, 0, len(all))
-	for _, e := range all {
-		name := e.Name()
-		if reservedVolumeName(name) {
-			continue
+// Directory order is arbitrary. Keep only the first limit eligible names in a
+// max-heap, including the trailing slash when comparing directory names.
+func directoryPage(ctx context.Context, dir *os.File, base, after string, req api.FileRequest, limit int) ([]api.FileEntry, bool, error) {
+	h := &fileEntryHeap{less: func(a, b api.FileEntry) bool { return a.Name < b.Name }}
+	more := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
 		}
-		t := e.Type()
-		if t == fs.ModeIrregular {
-			s, err := statAt(dir, name)
-			if err != nil {
+		batch, err := dir.ReadDir(256)
+		if err != nil && err != io.EOF {
+			return nil, false, err
+		}
+		for _, e := range batch {
+			name := e.Name()
+			if reservedVolumeName(name) {
 				continue
 			}
-			switch s.Mode & unix.S_IFMT {
-			case unix.S_IFDIR:
-				t = fs.ModeDir
-			case unix.S_IFREG:
-				t = 0
-			default:
+			t := e.Type()
+			if t == fs.ModeIrregular {
+				st, err := statAt(dir, name)
+				if err != nil {
+					continue
+				}
+				switch st.Mode & unix.S_IFMT {
+				case unix.S_IFDIR:
+					t = fs.ModeDir
+				case unix.S_IFREG:
+					t = 0
+				default:
+					continue
+				}
+			}
+			item := api.FileEntry{Name: base + name, Type: "file"}
+			if t.IsDir() {
+				item.Name += "/"
+				item.Type = "prefix"
+			} else if !t.IsRegular() {
 				continue
 			}
+			if item.Name <= after || !strings.HasPrefix(item.Name, req.Prefix) {
+				continue
+			}
+			if item.Name <= req.Cursor && !(t.IsDir() && req.Delimiter != "/" && strings.HasPrefix(req.Cursor, item.Name)) {
+				continue
+			}
+			if h.Len() < limit {
+				heap.Push(h, item)
+			} else {
+				more = true
+				if item.Name < h.entries[0].Name {
+					h.entries[0] = item
+					heap.Fix(h, 0)
+				}
+			}
 		}
-		switch {
-		case t.IsDir():
-			out = append(out, listEntry{name: name, dir: true})
-		case t.IsRegular():
-			out = append(out, listEntry{name: name})
+		if err == io.EOF {
+			break
 		}
 	}
-	sortKey := func(e listEntry) string {
-		if e.dir {
-			return e.name + "/"
-		}
-		return e.name
-	}
-	slices.SortFunc(out, func(a, b listEntry) int { return strings.Compare(sortKey(a), sortKey(b)) })
-	return out, nil
+	slices.SortFunc(h.entries, func(a, b api.FileEntry) int { return strings.Compare(a.Name, b.Name) })
+	return h.entries, more, nil
 }
 
 // prefixDir opens the deepest directory every key with prefix must be under: for "a/b/c" that
@@ -428,6 +440,23 @@ func (f *volumeFS) uploadDir(id string) (*os.File, string, error) {
 	return dir, string(b), nil
 }
 
+type multipartError struct {
+	code  string
+	cause error
+}
+
+func (e *multipartError) Error() string  { return e.cause.Error() }
+func (e *multipartError) Unwrap() error  { return e.cause }
+func invalidPart(code, msg string) error { return &multipartError{code, failFile(400, msg)} }
+
+func (f *volumeFS) requestUpload(req api.FileRequest) (*os.File, string, error) {
+	dir, key, err := f.uploadDir(req.UploadID)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", &multipartError{"NoSuchUpload", failFile(404, "Upload not found.")}
+	}
+	return dir, key, err
+}
+
 func (f *volumeFS) writePart(ctx context.Context, req api.FileRequest, body io.Reader) (api.FileResponse, error) {
 	if req.PartNumber < 1 || req.PartNumber > 10000 {
 		return api.FileResponse{}, failFile(400, "Part number must be from 1 to 10000.")
@@ -435,13 +464,12 @@ func (f *volumeFS) writePart(ctx context.Context, req api.FileRequest, body io.R
 	if body == nil {
 		return api.FileResponse{}, failFile(400, "Missing upload.")
 	}
-	dir, _, err := f.uploadDir(req.UploadID)
+	dir, _, err := f.requestUpload(req)
 	if err != nil {
 		return api.FileResponse{}, err
 	}
 	defer dir.Close()
-	name := partName(req.PartNumber)
-	_ = unix.Unlinkat(int(dir.Fd()), name, 0)
+	name := randomFileName()
 	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		return api.FileResponse{}, err
@@ -458,7 +486,15 @@ func (f *volumeFS) writePart(ctx context.Context, req api.FileRequest, body io.R
 	if err == nil {
 		err = file.Sync()
 	}
-	file.Close()
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err == nil {
+		err = unix.Renameat(int(dir.Fd()), name, int(dir.Fd()), partName(req.PartNumber))
+	}
 	if err != nil {
 		_ = unix.Unlinkat(int(dir.Fd()), name, 0)
 		return api.FileResponse{}, err
@@ -468,40 +504,57 @@ func (f *volumeFS) writePart(ctx context.Context, req api.FileRequest, body io.R
 
 func partName(n int) string { return "part-" + strconv.Itoa(n) }
 
-func (f *volumeFS) listParts(id string) (api.FileResponse, error) {
-	dir, _, err := f.uploadDir(id)
+func (f *volumeFS) listParts(req api.FileRequest) (api.FileResponse, error) {
+	dir, _, err := f.requestUpload(req)
 	if err != nil {
 		return api.FileResponse{}, err
 	}
 	defer dir.Close()
+	resp := api.FileResponse{Status: 200}
+	if req.EmptyPage {
+		return resp, nil
+	}
 	names, err := dir.Readdirnames(-1)
 	if err != nil {
 		return api.FileResponse{}, err
 	}
-	var parts []api.FilePart
+	marker, _ := strconv.Atoi(req.Cursor)
+	var numbers []int
 	for _, name := range names {
 		n, err := strconv.Atoi(strings.TrimPrefix(name, "part-"))
-		if err != nil || !strings.HasPrefix(name, "part-") {
-			continue
+		if err == nil && n > marker && n <= 10000 && name == partName(n) {
+			numbers = append(numbers, n)
 		}
-		file, err := regularAt(dir, name)
-		etag := ""
-		var size int64
-		if err == nil {
-			etag, _ = getUserAttr(file, "angel_md5")
-			if info, e := file.Stat(); e == nil {
-				size = info.Size()
-			}
-			file.Close()
-		}
-		parts = append(parts, api.FilePart{Number: n, ETag: etag})
-		_ = size
 	}
-	sort.Slice(parts, func(i, j int) bool { return parts[i].Number < parts[j].Number })
-	return api.FileResponse{Status: 200, Parts: parts}, nil
+	slices.Sort(numbers)
+	for _, n := range numbers {
+		if len(resp.Parts) == pageSize(req) {
+			resp.Next = strconv.Itoa(resp.Parts[len(resp.Parts)-1].Number)
+			break
+		}
+		file, err := regularAt(dir, partName(n))
+		if err != nil {
+			return api.FileResponse{}, err
+		}
+		etag, err := getUserAttr(file, "angel_md5")
+		info, statErr := file.Stat()
+		file.Close()
+		if err != nil {
+			return api.FileResponse{}, err
+		}
+		if statErr != nil {
+			return api.FileResponse{}, statErr
+		}
+		resp.Parts = append(resp.Parts, api.FilePart{Number: n, ETag: etag, Size: info.Size(), ModifiedUnixMs: info.ModTime().UnixMilli()})
+	}
+	return resp, nil
 }
 
-func (f *volumeFS) listUploads() (api.FileResponse, error) {
+func (f *volumeFS) listUploads(ctx context.Context, req api.FileRequest) (api.FileResponse, error) {
+	resp := api.FileResponse{Status: 200}
+	if req.EmptyPage {
+		return resp, nil
+	}
 	root, err := f.multipartRoot()
 	if err != nil {
 		return api.FileResponse{}, err
@@ -511,17 +564,65 @@ func (f *volumeFS) listUploads() (api.FileResponse, error) {
 	if err != nil {
 		return api.FileResponse{}, err
 	}
-	var entries []api.FileEntry
-	for _, name := range names {
-		dir, key, err := f.uploadDir(name)
+	prefixes := make(map[string]bool)
+	for _, id := range names {
+		if err := ctx.Err(); err != nil {
+			return api.FileResponse{}, err
+		}
+		dir, key, err := f.uploadDir(id)
 		if err != nil {
 			continue
 		}
-		info, _ := dir.Stat()
+		// The directory mtime changes on every part. The key file is immutable.
+		st, err := statAt(dir, "key")
 		dir.Close()
-		entries = append(entries, api.FileEntry{Name: key, Type: name, Modified: info.ModTime()})
+		if err != nil || !strings.HasPrefix(key, req.Prefix) || key < req.Cursor {
+			continue
+		}
+		if req.Delimiter != "" {
+			if i := strings.Index(key[len(req.Prefix):], req.Delimiter); i >= 0 {
+				prefix := key[:len(req.Prefix)+i+len(req.Delimiter)]
+				if prefix > req.Cursor && !prefixes[prefix] {
+					prefixes[prefix] = true
+					resp.Entries = append(resp.Entries, api.FileEntry{Name: prefix, Type: "prefix"})
+				}
+				continue
+			}
+		}
+		if key == req.Cursor && req.UploadMarker == "" {
+			continue
+		}
+		resp.Entries = append(resp.Entries, api.FileEntry{Name: key, Type: id, Modified: time.Unix(st.Mtim.Sec, st.Mtim.Nsec)})
 	}
-	return api.FileResponse{Status: 200, Entries: entries}, nil
+	slices.SortFunc(resp.Entries, func(a, b api.FileEntry) int {
+		if a.Name != b.Name {
+			return strings.Compare(a.Name, b.Name)
+		}
+		if c := a.Modified.Compare(b.Modified); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Type, b.Type)
+	})
+	if req.Cursor != "" && req.UploadMarker != "" {
+		for i, e := range resp.Entries {
+			if e.Name != req.Cursor {
+				break
+			}
+			if e.Type == req.UploadMarker {
+				resp.Entries = resp.Entries[i+1:]
+				break
+			}
+		}
+	}
+	if n := pageSize(req); len(resp.Entries) > n {
+		resp.Entries = resp.Entries[:n]
+		last := resp.Entries[n-1]
+		resp.Next = last.Name
+		if last.Type != "prefix" {
+			resp.UploadID = last.Type
+		}
+	}
+	return resp, nil
 }
 
 func (f *volumeFS) abortMultipart(id string) error {
@@ -537,13 +638,23 @@ func (f *volumeFS) abortMultipart(id string) error {
 // publishes it under the volume lock, then removes the upload. With block cloning on, the
 // copy_file_range joins are metadata only.
 func (f *volumeFS) assembleMultipart(ctx context.Context, req api.FileRequest) (*stagedFile, error) {
-	dir, key, err := f.uploadDir(req.UploadID)
+	dir, key, err := f.requestUpload(req)
 	if err != nil {
 		return nil, err
 	}
 	defer dir.Close()
 	if len(req.Parts) == 0 {
 		return nil, failFile(400, "List the parts to complete.")
+	}
+	var prev int
+	for _, part := range req.Parts {
+		if part.Number < 1 || part.Number > 10000 {
+			return nil, invalidPart("InvalidPart", "Part number out of range.")
+		}
+		if part.Number <= prev {
+			return nil, invalidPart("InvalidPartOrder", "Parts must be in ascending order.")
+		}
+		prev = part.Number
 	}
 	if err := f.mkdirParents(key); err != nil {
 		return nil, err
@@ -573,15 +684,10 @@ func (f *volumeFS) assembleMultipart(ctx context.Context, req api.FileRequest) (
 		}
 	}()
 	partSums := md5.New()
-	var prev int
 	for i, part := range req.Parts {
-		if part.Number <= prev {
-			return nil, failFile(400, "Parts must be in ascending order.")
-		}
-		prev = part.Number
 		src, err := regularAt(dir, partName(part.Number))
 		if err != nil {
-			return nil, failFile(400, "A listed part is missing.")
+			return nil, invalidPart("InvalidPart", "A listed part is missing.")
 		}
 		info, err := src.Stat()
 		if err != nil {
@@ -590,22 +696,23 @@ func (f *volumeFS) assembleMultipart(ctx context.Context, req api.FileRequest) (
 		}
 		if i < len(req.Parts)-1 && info.Size() < 5<<20 {
 			src.Close()
-			return nil, failFile(400, "Each part except the last must be at least 5 MiB.")
+			return nil, invalidPart("EntityTooSmall", "Each part except the last must be at least 5 MiB.")
 		}
-		etag, _ := getUserAttr(src, "angel_md5")
-		if part.ETag != "" && etag != "" && !strings.EqualFold(strings.Trim(part.ETag, `"`), etag) {
+		etag, attrErr := getUserAttr(src, "angel_md5")
+		if attrErr != nil || etag == "" || !strings.EqualFold(strings.Trim(part.ETag, `"`), etag) {
 			src.Close()
-			return nil, failFile(400, "A part ETag does not match.")
+			return nil, invalidPart("InvalidPart", "A part ETag does not match.")
 		}
 		if _, err = copyFileRange(ctx, out, src); err != nil {
 			src.Close()
 			return nil, err
 		}
 		src.Close()
-		sum, _ := hex.DecodeString(etag)
-		if len(sum) == md5.Size {
-			_, _ = partSums.Write(sum)
+		sum, err := hex.DecodeString(etag)
+		if err != nil || len(sum) != md5.Size {
+			return nil, invalidPart("InvalidPart", "Invalid part checksum.")
 		}
+		_, _ = partSums.Write(sum)
 	}
 	etag := hex.EncodeToString(partSums.Sum(nil)) + "-" + strconv.Itoa(len(req.Parts))
 	if err := setUserAttr(out, "angel_md5", etag); err != nil {

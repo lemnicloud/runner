@@ -338,3 +338,26 @@ func TestStorageRestrictedPolicyAllowsCleanupAndMetadata(t *testing.T) {
 		t.Fatal("restricted policy could not delete object", err)
 	}
 }
+
+func TestStorageReadConditions(t *testing.T) {
+	modified := time.Date(2026, 1, 1, 0, 0, 0, 500, time.UTC)
+	old := modified.Add(-time.Hour).Format(http.TimeFormat)
+	same := modified.Format(http.TimeFormat)
+	for _, tc := range []struct {
+		h    http.Header
+		want int
+	}{
+		{http.Header{"If-Match": {`"other", "current"`}, "If-Unmodified-Since": {old}}, 200},
+		{http.Header{"If-None-Match": {`"other"`}, "If-Modified-Since": {same}}, 200},
+		{http.Header{"If-None-Match": {`W/"current"`}}, 304},
+		{http.Header{"If-Match": {`W/"current"`}}, 412},
+		{http.Header{"If-None-Match": {"*"}}, 304},
+		{http.Header{"If-Unmodified-Since": {old}}, 412},
+		{http.Header{"If-Modified-Since": {same}}, 304},
+		{http.Header{"If-Modified-Since": {"bad date"}}, 200},
+	} {
+		if got := readCondition(tc.h, "current", modified); got != tc.want {
+			t.Errorf("%v: got %d, want %d", tc.h, got, tc.want)
+		}
+	}
+}
